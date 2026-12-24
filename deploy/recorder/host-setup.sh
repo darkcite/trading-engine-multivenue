@@ -75,7 +75,11 @@ if env | grep -Eq '^[A-Z0-9_]*(_KEY|_SECRET|_SEED|_PASSPHRASE)='; then
   die "there is a key in this environment; a recorder host holds none"
 fi
 
-run apt-get install -y -q zstd chrony
+if ! command -v zstd >/dev/null || ! command -v chronyd >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  run apt-get update -q
+  run apt-get install -y -q zstd chrony
+fi
 id mv >/dev/null 2>&1 || run useradd --create-home --shell /usr/sbin/nologin mv
 own=(-o mv -g mv)
 [ -n "$ROOT" ] && own=()

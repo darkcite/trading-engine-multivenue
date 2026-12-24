@@ -81,7 +81,10 @@ and only then leaves the note on the host. The ssh login needs
 - Checked by `claude-worker/tests/test_recorder_sh.py`: the three host scripts on
   a seeded tree, among them that a damaged pack, a wrong note and a full disk
   each delete nothing that has no second copy.
-- NOT checked: `host-setup.sh` on a real Ubuntu host; a complete boot and a run on live public feeds from Linux, and
+- Checked once by hand on Ubuntu 24.04 (24 December 2026, in a container, so
+  systemd itself did not run): `host-setup.sh` as root, the daily pack as `mv`,
+  the pull through `sudo`, and `systemd-analyze verify` over every unit.
+- NOT checked: a complete boot and a run on live public feeds from Linux, and
   `capture-catalog` over what it writes. Do one of at most two
   hours before trusting a recorder host, and compare its tick counts with the
   Mac's run of the same window.
