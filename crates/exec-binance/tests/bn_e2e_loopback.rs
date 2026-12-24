@@ -141,6 +141,18 @@ use exec_router::{
 };
 use ingress_binance::discovery::BnDiscovery;
 
+/// How long a step that MUST happen may take before the test gives up. It
+/// decides nothing on a healthy host (each lands in milliseconds); on a loaded
+/// one, 10 s failed six of these tests on 2026-12-24 that pass alone. Limits
+/// that are part of a claim ("within the countdown") keep their own numbers.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The clock's own round comes every 60 s, so a round a REFUSAL starts has to
+/// be seen well inside that or the wait proves nothing.
+const CLOCK_ROUND: Duration = Duration::from_secs(20);
+/// A gateway that sweeps and exits does so within its own 3 s.
+const SHUTDOWN: Duration = Duration::from_secs(15);
+
 /// The M1 anchor: this boot binds BTCUSDT under the alias id, so every
 /// order AND every fill on it carries 7 (obligation 7).
 const ALIAS: SymbolId = LEGACY_BN_ANCHOR_SYM;
@@ -199,7 +211,7 @@ impl Engine {
     }
 
     fn until(&mut self, what: &str, cond: impl Fn(&Self) -> bool) {
-        self.until_within(what, Duration::from_secs(10), cond);
+        self.until_within(what, PATIENCE, cond);
     }
 
     fn until_within(&mut self, what: &str, limit: Duration, cond: impl Fn(&Self) -> bool) {
@@ -593,10 +605,10 @@ impl<const J: usize> Rig<J> {
                 break;
             }
             e.drain_lane();
-            assert!(t0.elapsed() < Duration::from_secs(10), "timed out: the slot is seeded");
+            assert!(t0.elapsed() < PATIENCE, "timed out: the slot is seeded");
             thread::sleep(Duration::from_micros(250));
         }
-        assert!(booted.elapsed() < Duration::from_secs(10));
+        assert!(booted.elapsed() < PATIENCE);
         // The dead-man is proven (one countdown answered) before any maker
         // — none in Portfolio Margin or PM Pro (IoC-only).
         if maker_ok {
@@ -617,7 +629,7 @@ impl<const J: usize> Rig<J> {
         self.e.d.on_shutdown();
         let t0 = Instant::now();
         while !self.gw_thread.is_finished() {
-            if t0.elapsed() > Duration::from_secs(5) {
+            if t0.elapsed() > SHUTDOWN {
                 self.stop.store(true, Ordering::Relaxed);
                 panic!("the shutdown sweep did not end the gateway");
             }
@@ -682,7 +694,7 @@ fn the_arm_trades_end_to_end_against_a_scripted_venue() {
             break;
         }
         e.drain_lane();
-        assert!(t0.elapsed() < Duration::from_secs(10), "timed out: the IoC");
+        assert!(t0.elapsed() < PATIENCE, "timed out: the IoC");
         thread::sleep(Duration::from_micros(250));
     }
     assert_eq!(e.resting(), 0);
@@ -961,7 +973,7 @@ fn an_anchor_the_journal_refused_is_flagged_and_offered_until_it_lands() {
             break;
         }
         rig.e.turn();
-        assert!(t0.elapsed() < Duration::from_secs(10), "the anchor never landed: {anchor:?}");
+        assert!(t0.elapsed() < PATIENCE, "the anchor never landed: {anchor:?}");
         thread::sleep(Duration::from_micros(250));
     }
     assert_eq!(anchor, Some(1_000_000_000), "the session's first reconciled equity");
@@ -1568,7 +1580,7 @@ fn a_1021_resyncs_the_clock_and_its_place_is_never_resent() {
     venue.with(|v| v.refuse_place = Some(-1021));
     assert_eq!(e.d.submit(&order(501, Side::Bid, ORDER_KIND_IOC, 65_000_000_000, 2_000)), Ok(()));
     e.until("the refusal", |e| e.retired(RETIRED_REJECTED) == 1);
-    e.until("the clock's round", |_| venue.with(|v| times(v)) == t0 + 4);
+    e.until_within("the clock's round", CLOCK_ROUND, |_| venue.with(|v| times(v)) == t0 + 4);
     assert_eq!(e.d.live().counters().rejected, 1);
     // The arm learns the clock measured again from the next pulse.
     e.idle_for(300);
@@ -1661,7 +1673,7 @@ fn a_5028_resyncs_the_clock_and_its_place_is_never_resent() {
     venue.with(|v| v.refuse_place = Some(-5028));
     assert_eq!(e.d.submit(&order(511, Side::Bid, ORDER_KIND_IOC, 65_000_000_000, 2_000)), Ok(()));
     e.until("the refusal", |e| e.retired(RETIRED_REJECTED) == 1);
-    e.until("the clock's round", |_| venue.with(|v| times(v)) == t0 + 4);
+    e.until_within("the clock's round", CLOCK_ROUND, |_| venue.with(|v| times(v)) == t0 + 4);
     assert_eq!(e.d.live().counters().rejected, 1);
     e.idle_for(300);
     assert_eq!(e.d.submit(&order(512, Side::Bid, ORDER_KIND_IOC, 65_000_000_000, 2_000)), Ok(()));

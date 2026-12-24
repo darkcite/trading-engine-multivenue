@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Anton (darkcite)
+#
+# The gates, on Linux, at every push to main and every pull request.
+# No secret, no deploy, no write permission. The Mac battery (CLAUDE.md
+# "Gates") stays the authority; `bench-check` is not here because its baseline
+# belongs to one machine.
+name: gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gates-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  # .cargo/config.toml builds for znver3; a hosted runner may be another CPU.
+  # RUSTFLAGS replaces the file's flags (it does not add to them).
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  NEXTEST_VERSION: "0.9.145"
+  NEXTEST_SHA256: "32aa82416099eb12fffae9cf1a279ad201fecbd3f74826c613e32e9006b29867"
+
+jobs:
+  audits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: make license-check
+      - run: make copy-audit
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup show
+      - run: make lint
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup show
+      - name: Install cargo-nextest (pinned by hash)
+        run: |
+          curl -sSfL -o nextest.tgz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${NEXTEST_VERSION}/cargo-nextest-${NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${NEXTEST_SHA256}  nextest.tgz" | sha256sum -c -
+          tar -xzf nextest.tgz -C "$HOME/.cargo/bin"
+          rm nextest.tgz
+      - name: zsh (the wrapper tests skip without it)
+        run: sudo apt-get update -q && sudo apt-get install -y -q zsh
+      - run: cargo nextest run --workspace --no-fail-fast
+
+  alloc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: rustup show
+      - run: make alloc-assert
+
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install uv
+        run: python3 -m pip install --user --break-system-packages uv==0.14.0
+      - name: Tools the archive tests call
+        run: sudo apt-get update -q && sudo apt-get install -y -q sqlite3 zstd zsh
+      - run: make py-lint
+      - run: make py-test

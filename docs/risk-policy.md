@@ -19965,3 +19965,59 @@ The harness (`cargo bench -p bench --bench t2t`) on the M4 Pro, with both engine
 - **The decisions do not change:** T1-d is deferred, so the member is untouched.
 - **The signer** passes its tests and proptest, and testnet `exec-smoke` phases A, B and C.
 - **The real gateway on testnet:** `exec-smoke --lifecycle --hl-perp` (XH4g: BTC, ETH, SOL; 20 cycles, 3 IoC pairs) exit 0, the bar met. 209 actions signed from the pool, 0 by RFC 6979, and the venue took every one. The pool was full (64) at the end.
+
+## FASTBOOK — Hyperliquid's fast `l2Book`, and the 30 s staleness budget (2026-12-24)
+
+### Why
+
+- The venue's default `l2Book` push is on a timer of its own, and the timer has
+  slowed: one every 3.3 s in August, 5.3 s in September, ~12 s in November,
+  18.1 s at the median on 2026-12-24 (18.6 s at most, one coin, 60 s).
+- `HL_STALENESS_BUDGET_NS` was 10 s, so an ingress on that feed cuts every
+  session before its second book, for ever.
+- A subscription that carries `"fast":true` is pushed about every 0.54 s, five
+  levels a side (the engine keeps five: `DEPTH_K`). The venue echoes the flag in
+  its ack. **It is not in the venue's public documentation**, so it is treated
+  as something that can go away.
+
+### What changed
+
+- **The budget is 30 s**: ~1.6 times today's default tick, half the venue's own
+  60 s idle cut. A dead subscription is found 20 s later than before; `bbo`,
+  which carries the touch, is a separate feed: its ticks still carry the delay
+  flag, but nothing times a `bbo` that goes silent (only `l2Book` is timed).
+- **`run --hl-fast-book`** (off by default; `HL_FAST_BOOK=1` in
+  `strategy.conf`) puts the flag on every `l2Book` subscribe, and on the
+  unsubscribe of a roll, because the venue keys a subscription by its whole
+  object. Without the flag every byte on the wire is what it was.
+
+### The fallback
+
+The next connections ask for the normal book, for ten minutes, when a fast one:
+
+1. never verified (a venue error, a close or a missing ack before the last ack);
+2. went quiet past the budget **while the socket was still alive** (a dead
+   network silences every channel and says nothing about the feed); or
+3. was acked without the flag. That session goes on, on the normal book.
+
+After ten minutes the next RECONNECT asks for the fast book again. A healthy
+session on the normal book is never cut to retry.
+
+### What to watch
+
+- `engine_ingress_hyperliquid_fast_book_on` (1 = this connection asked for the
+  fast book and was not refused) and
+  `engine_ingress_hyperliquid_fast_book_fallbacks_total`.
+- The log: `asking for the FAST l2Book`, `the fast l2Book failed`.
+- **The tape grows**: `hl-depth.pmlr` is written on change, and the fast book
+  changes about twice a second per coin.
+- An outcome leg's touch is also published from its `l2Book`, so a member sees
+  more ticks. A fill record made on one book is not the other's.
+- **A push that arrives behind a newer `bbo` publishes no touch** (its ladder is
+  still captured): 5.7 % of the fast pushes on outcome legs came late in a
+  30-minute capture and 3.0 % would have put an older price back, where none of
+  612 default pushes did. `engine_ingress_hyperliquid_late_book_touches_total`.
+
+### Rollback
+
+Drop the flag and restart. The 30 s budget is compiled in.

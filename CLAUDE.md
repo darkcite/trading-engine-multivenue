@@ -14,7 +14,7 @@ Deribit, Hyperliquid (incl. HIP-4 outcome markets), HyperEVM, Bybit, MEXC
 (data-only), Hypercall options, Polymarket CLOB and Polygon RPC. Strategies
 are composed at boot from a 16-slot set and may trade **any subset**;
 **Polymarket is one venue among several, not the target**. v1 runs on a
-MacBook Pro M4 on free-tier APIs. Claude (the `claude-worker` process, and
+MacBook (an Air M5 since 2026-11-05) on free-tier APIs. Claude (the `claude-worker` process, and
 in-session) is an **offline strategy researcher** — never in the hot path.
 
 Slots (`crates/strategy-set`: one `member_table!` row and one `SlotMask`
@@ -43,8 +43,7 @@ refused). A binary rollback rolls the wrapper back too.
 
 ## Live safety — before you touch the running engine
 
-- **Assume real money is at stake.** A slot can be LIVE (slot 3 has been
-  since 2026-10-16). Read `/state` (`boot.git_sha`, `exec`, the slot blocks)
+- **Assume real money is at stake.** A slot can be LIVE. Read `/state` (`boot.git_sha`, `exec`, the slot blocks)
   and `docs/state.md` before any restart, arming, slot, universe or config
   change. Never take armed/live state from a project doc or memory.
 - Restarts only at a safe minute the operator approves, off the 15-minute
@@ -61,7 +60,7 @@ refused). A binary rollback rolls the wrapper back too.
 ## Where to look — and where not to
 
 - **Authority, highest first:** this file → `docs/risk-policy.md` (caps, kill
-  switches, LAWS E-1..E-9 + E-11, BX-n, one section per slot; ~17 000 lines:
+  switches, LAWS E-1..E-9 + E-11, BX-n, one section per slot; ~20 000 lines:
   `grep -n '^## '` and read by section, never whole) → `docs/state.md` →
   `PLAN.md` → the lane's vault log. Memory and claude.ai project docs are
   context, never authority.

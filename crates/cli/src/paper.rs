@@ -2801,6 +2801,10 @@ pub fn build_hl_families(
 /// `mark_lane` (HC11): the MARK rides the event lane even without rolling
 /// families — slot 7 reads each underlying's `oraclePx` (`Mark.v1`), the
 /// price Hypercall settles on.
+///
+/// `fast_book` (FASTBOOK, `--hl-fast-book`): ask for the venue's fast
+/// `l2Book`, five levels a side every ~0.5 s; the driver returns to the
+/// normal book by itself when the fast one fails.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_hyperliquid(
     ep: WssEndpoint,
@@ -2812,6 +2816,7 @@ pub fn spawn_hyperliquid(
     wall_anchor: core_time::WallAnchor,
     mark_lane: bool,
     stale_after_ms: u32,
+    fast_book: bool,
     mut producer: Producer<Tick, TICK_RING_SIZE>,
     mut event_tx: Producer<ChannelEvent, EVENT_RING_SIZE>,
     trade_tx: Producer<TradePrint, TRADE_RING_SIZE>,
@@ -2855,6 +2860,9 @@ pub fn spawn_hyperliquid(
             );
             // VT2: venue default or the operator's `--stale-after-ms hl:<ms>`.
             driver.set_stale_after_ms(stale_after_ms);
+            // FASTBOOK: `--hl-fast-book`; the driver falls back by itself.
+            driver.set_fast_book(fast_book);
+            let mut book_was_fast = false;
             // BIN15 O2: rolling families. An empty table leaves every
             // path in the driver exactly as it was before BIN15.
             let has_families = !families.is_empty();
@@ -2890,6 +2898,20 @@ pub fn spawn_hyperliquid(
                 // minute, so a family whose deployer stopped creating
                 // instances cannot turn every reconnect into a fetch.
                 let retired = driver.reset_for_reconnect(now_ns());
+                // FASTBOOK: say which book this connection asks for whenever
+                // it changes (boot, fallback, retry).
+                let book_is_fast = driver.fast_book_on();
+                if fast_book && book_is_fast != book_was_fast {
+                    if book_is_fast {
+                        tracing::info!("hyperliquid: asking for the FAST l2Book");
+                    } else {
+                        tracing::warn!(
+                            retry_s = ingress_hyperliquid::HL_FAST_BOOK_RETRY_NS / 1_000_000_000,
+                            "hyperliquid: the fast l2Book failed — back on the normal one"
+                        );
+                    }
+                    book_was_fast = book_is_fast;
+                }
                 if retired > 0 {
                     tracing::warn!(
                         retired,
@@ -4873,6 +4895,15 @@ impl Observability {
             let ingress_hl_trades_empty = reg
                 .register_gauge("engine_ingress_hyperliquid_trades_empty_total")
                 .map_err(|_| "register engine_ingress_hyperliquid_trades_empty_total")?;
+            let ingress_hl_fast_book_on = reg
+                .register_gauge("engine_ingress_hyperliquid_fast_book_on")
+                .map_err(|_| "register engine_ingress_hyperliquid_fast_book_on")?;
+            let ingress_hl_fast_book_fallbacks = reg
+                .register_gauge("engine_ingress_hyperliquid_fast_book_fallbacks_total")
+                .map_err(|_| "register engine_ingress_hyperliquid_fast_book_fallbacks_total")?;
+            let ingress_hl_late_book_touches = reg
+                .register_gauge("engine_ingress_hyperliquid_late_book_touches_total")
+                .map_err(|_| "register engine_ingress_hyperliquid_late_book_touches_total")?;
             // HK42: the Binance options connections' own three, out of
             // the venue's (`IngressStatusSet::binance_options`).
             let ingress_bn_opt_seq_regressions = reg
@@ -5149,6 +5180,9 @@ impl Observability {
                 ingress_hl_outcome_bbo_one_sided,
                 ingress_hl_unsub_acks,
                 ingress_hl_trades_empty,
+                ingress_hl_fast_book_on,
+                ingress_hl_fast_book_fallbacks,
+                ingress_hl_late_book_touches,
                 ingress_bn_opt_seq_regressions,
                 ingress_bn_opt_stale_ticks,
                 ingress_bn_opt_feed_delay,
@@ -5590,6 +5624,12 @@ pub struct EngineCounters {
     pub ingress_hl_unsub_acks: core_metrics::GaugeId,
     /// HK37: `engine_ingress_hyperliquid_trades_empty_total`.
     pub ingress_hl_trades_empty: core_metrics::GaugeId,
+    /// FASTBOOK: `engine_ingress_hyperliquid_fast_book_on`.
+    pub ingress_hl_fast_book_on: core_metrics::GaugeId,
+    /// FASTBOOK: `engine_ingress_hyperliquid_fast_book_fallbacks_total`.
+    pub ingress_hl_fast_book_fallbacks: core_metrics::GaugeId,
+    /// FASTBOOK: `engine_ingress_hyperliquid_late_book_touches_total`.
+    pub ingress_hl_late_book_touches: core_metrics::GaugeId,
     /// HK42: `engine_ingress_binance_options_seq_regressions_total`.
     pub ingress_bn_opt_seq_regressions: core_metrics::GaugeId,
     /// HK42: `engine_ingress_binance_options_stale_ticks_total`.
@@ -11164,6 +11204,12 @@ where
                         .set(ing.hl_roll.unsub_acks() as i64);
                     reg.gauge(ids.ingress_hl_trades_empty)
                         .set(ing.hl_roll.trades_empty() as i64);
+                    reg.gauge(ids.ingress_hl_fast_book_on)
+                        .set(i64::from(ing.hl_roll.fast_book_on()));
+                    reg.gauge(ids.ingress_hl_fast_book_fallbacks)
+                        .set(ing.hl_roll.fast_book_fallbacks() as i64);
+                    reg.gauge(ids.ingress_hl_late_book_touches)
+                        .set(ing.hl_roll.late_book_touches() as i64);
                     reg.gauge(ids.ingress_bn_opt_seq_regressions)
                         .set(ing.binance_options.seq_regressions_total() as i64);
                     reg.gauge(ids.ingress_bn_opt_stale_ticks)

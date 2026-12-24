@@ -1015,6 +1015,9 @@ pub struct HlRollStatus {
     outcome_bbo_one_sided: ::core::sync::atomic::AtomicU64,
     unsub_acks: ::core::sync::atomic::AtomicU64,
     trades_empty: ::core::sync::atomic::AtomicU64,
+    fast_book_on: ::core::sync::atomic::AtomicU64,
+    fast_book_fallbacks: ::core::sync::atomic::AtomicU64,
+    late_book_touches: ::core::sync::atomic::AtomicU64,
 }
 
 impl HlRollStatus {
@@ -1030,6 +1033,9 @@ impl HlRollStatus {
             outcome_bbo_one_sided: AtomicU64::new(0),
             unsub_acks: AtomicU64::new(0),
             trades_empty: AtomicU64::new(0),
+            fast_book_on: AtomicU64::new(0),
+            fast_book_fallbacks: AtomicU64::new(0),
+            late_book_touches: AtomicU64::new(0),
         }
     }
 
@@ -1039,6 +1045,54 @@ impl HlRollStatus {
     pub fn inc_unsub_acks(&self) {
         self.unsub_acks
             .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// FASTBOOK: whether the current connection asks for the fast
+    /// `l2Book` (set at every (re)connect, cleared when the venue answers
+    /// without the flag).
+    #[inline]
+    pub fn set_fast_book_on(&self, on: bool) {
+        self.fast_book_on
+            .store(u64::from(on), ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// FASTBOOK: the ingress went back to the normal `l2Book`.
+    #[inline]
+    pub fn inc_fast_book_fallbacks(&self) {
+        self.fast_book_fallbacks
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `engine_ingress_hyperliquid_fast_book_on` (1 = asked for and not
+    /// refused on this connection).
+    #[inline]
+    #[must_use]
+    pub fn fast_book_on(&self) -> bool {
+        self.fast_book_on.load(::core::sync::atomic::Ordering::Relaxed) != 0
+    }
+
+    /// FASTBOOK: an outcome leg's `l2Book` push arrived behind a newer tick
+    /// of the leg — its touch is not published (its ladder is).
+    #[inline]
+    pub fn inc_late_book_touches(&self) {
+        self.late_book_touches
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `engine_ingress_hyperliquid_late_book_touches_total`.
+    #[inline]
+    #[must_use]
+    pub fn late_book_touches(&self) -> u64 {
+        self.late_book_touches
+            .load(::core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `engine_ingress_hyperliquid_fast_book_fallbacks_total`.
+    #[inline]
+    #[must_use]
+    pub fn fast_book_fallbacks(&self) -> u64 {
+        self.fast_book_fallbacks
+            .load(::core::sync::atomic::Ordering::Relaxed)
     }
 
     /// HK37: the venue answered a `trades` subscribe with its empty

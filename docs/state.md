@@ -6,6 +6,33 @@ TRUTH — when they disagree, `/state` wins and this file is fixed. Rewrite the
 affected paragraph at each lane close; the superseded text goes to
 `docs/arch/claude-md-state-log-*.md`, as before.
 
+## Read this first (2026-12-24) — a new host; everything below describes the old one
+
+- **Main's engine is not running anywhere.** The development host changed on
+  2026-11-05 (now a MacBook Air, M5, 24 GB); the checkout is
+  `~/Documents/trading-engine-multivenue`. Nothing answers on
+  `127.0.0.1:9191` there and `~/multivenue/` does not exist, so every boot,
+  run id, armed slot, launchd label and rollback kit named below is history.
+- **`main` on GitHub is the record.** A commit, branch or state file named
+  below that is not there did not move to this host.
+- **What main gained since:** TERM (merged 2026-11-12, `bec83d14`, PAPER
+  only); the build profiles and the recorder build (`64439c9d`, 2026-12-24);
+  the change below.
+- **FASTBOOK (2026-12-24): main can hold a Hyperliquid connection again.** The
+  venue's default `l2Book` push had slowed to one every ~18 s, past the 10 s
+  staleness budget, so every session would have been cut before its second
+  book. The budget is 30 s, and `--hl-fast-book` (off by default) asks for the
+  venue's fast book. Risk policy "FASTBOOK".
+- **Before main's first boot here:** create `~/multivenue/` (the examples in
+  the repo root), rebuild `target/release` (G0), re-measure the venue
+  latencies (this host is not the one in `docs/venue-latency.md`), and re-cut
+  the bench baseline — `make bench-check` compares against the old Mac's.
+- The recorder build has run offline only. Give it one run of up to two hours
+  on live feeds before relying on it.
+- **Checks on GitHub:** `.github/workflows/gates.yml` runs the gates on Linux
+  at every push to `main` and every pull request. The Mac battery stays the
+  authority: Linux does not run `bench-check`.
+
 ## Corrections found 2026-10-17 (they supersede the dated text below — verify on `/state`)
 
 - **Slot 3 (bin15) is LIVE** at the $2 / $5 dust frame since 2026-10-16, on

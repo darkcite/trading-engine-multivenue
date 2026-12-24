@@ -6601,14 +6601,18 @@ mod tests {
 
     #[test]
     fn shutdown_sweeps_then_clears_the_switch() {
-        let (mut arm, v) = armed(&quick());
+        // A bound far past what a loaded host needs: returning well inside it
+        // is the claim, not a speed.
+        let mut c = quick();
+        c.shutdown_ms = 10_000;
+        let (mut arm, v) = armed(&c);
         let stop = Arc::new(AtomicBool::new(false));
         let h = responder(v, |_| SWEEP_CLEAR, true, Arc::clone(&stop));
         let t0 = now_ns();
         arm.on_shutdown();
         stop.store(true, Ordering::Relaxed);
         let v = h.join().expect("the responder");
-        assert!(now_ns() - t0 < 250_000_000, "confirmed before the bound");
+        assert!(now_ns() - t0 < 5_000_000_000, "confirmed before the bound");
         assert_eq!(arm.open_orders(), 0);
         assert_eq!(arm.counters().shutdown_unconfirmed, 0);
         let last = v

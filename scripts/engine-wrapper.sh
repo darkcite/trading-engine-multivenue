@@ -443,4 +443,15 @@ if [ -n "${RAW_TAP:-}" ]; then
   fi
   echo "engine-wrapper: raw tap ${TAP_ARGS[*]}" >&2
 fi
-exec ./target/release/multivenue-engine run --paper --strategy "$STRATEGY" "${EXEC_ARGS[@]}" "${HYPARB_ARGS[@]}" "${XMM_ARGS[@]}" "${HCV_ARGS[@]}" "${PMJ_ARGS[@]}" "${TAP_ARGS[@]}"
+# FASTBOOK (2026-12-24): HL_FAST_BOOK=1 in strategy.conf passes
+# --hl-fast-book: Hyperliquid's fast `l2Book` (five levels a side about every
+# 0.5 s; undocumented). The engine returns to the normal book by itself when
+# the fast one fails. Absent or 0 = off; anything else is refused (exit 78).
+FEED_ARGS=()
+case "${HL_FAST_BOOK:-0}" in
+  0) ;;
+  1) FEED_ARGS=(--hl-fast-book)
+     echo "engine-wrapper: HL fast l2Book ON" >&2 ;;
+  *) echo "engine-wrapper: refusing — HL_FAST_BOOK must be 0 or 1 (got '$HL_FAST_BOOK')" >&2; exit 78 ;;
+esac
+exec ./target/release/multivenue-engine run --paper --strategy "$STRATEGY" "${EXEC_ARGS[@]}" "${HYPARB_ARGS[@]}" "${XMM_ARGS[@]}" "${HCV_ARGS[@]}" "${PMJ_ARGS[@]}" "${TAP_ARGS[@]}" "${FEED_ARGS[@]}"

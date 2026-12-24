@@ -44,7 +44,7 @@
 //! snapshot *by construction*. The monitor is pure staleness
 //! ([`HlStaleness`]): per subscribed coin, the `l2Book` venue `time`
 //! must strictly advance within the configured budget (default
-//! **10 s** — live-measured push cadence is ~3.3 s per coin, see
+//! **30 s** — the venue's default push was every ~18 s on 2026-12-24, see
 //! [`HL_STALENESS_BUDGET_NS`]) or the session is flagged and
 //! reconnected. A staleness trip counts into `gaps_total` — the §6.4
 //! counter set has no dedicated stale counter; the pairing
@@ -1413,7 +1413,14 @@ pub fn expected_mask(coins: &HlCoinTable) -> (MaskBits, GlobalBits) {
 // Staleness monitor (§6.2 row: Hyperliquid)
 // ---------------------------------------------------------------
 
-/// Default staleness budget: **10 s**.
+/// Default staleness budget: **30 s** (operator approval 2026-12-24).
+///
+/// The venue's default `l2Book` tick has kept growing: 3.3 s in August,
+/// 5.3 s in September, ~12 s in November, and on 2026-12-24 18.1 s at the
+/// median (18.6 s at most). Under 10 s every session was cut before its
+/// second book. 30 s is ~1.6x today's tick and half the venue's own 60 s
+/// idle cutoff. The fast book (`--hl-fast-book`) ticks every ~0.5 s and is
+/// judged under the same budget. The history below is the 10 s one's.
 ///
 /// Plan §4.3 assumed "full snapshot every block, ≥ 0.5 s cadence"
 /// and budgeted 2× block cadence (2 s). Live probe 2026-08-14
@@ -1423,10 +1430,8 @@ pub fn expected_mask(coins: &HlCoinTable) -> (MaskBits, GlobalBits) {
 /// budget tripped every session by construction. Re-measured
 /// 2026-09-19 on mainnet (7 subscriptions, BTC + two outcome legs):
 /// **5.33 s median, 4.4–6.0 s range**, again uniform across coins.
-/// 10 s is ~2× that period; still fast enough that a dead
-/// subscription is caught well inside the venue's own 60 s idle
-/// cutoff.
-pub const HL_STALENESS_BUDGET_NS: u64 = 10_000_000_000;
+/// 10 s was ~2× that period (the budget until 2026-12-24).
+pub const HL_STALENESS_BUDGET_NS: u64 = 30_000_000_000;
 
 /// Per-coin staleness monitor over `l2Book` snapshots. Stateless
 /// snapshots have no chain — the only integrity signal is *the
@@ -1611,12 +1616,19 @@ pub enum HlSubVerb {
 /// pair (well inside the 2000 client msgs/min budget). A global channel
 /// leaves the two coin parts empty. `false`, with `parts` untouched,
 /// when coin presence disagrees with the channel.
+///
+/// FASTBOOK (2026-12-24): `fast_book` asks for the venue's fast `l2Book`
+/// (`"fast":true` in the subscription object; five levels a side about
+/// every 0.5 s, against the whole book on an ~18 s tick). It is spelled
+/// into `l2Book` frames only, and into an UNSUBSCRIBE as well as a
+/// subscribe: the venue keys a subscription by its whole object.
 #[inline]
 #[must_use = "on `false` the parts were not written"]
 pub fn subscription_parts<'a>(
     verb: HlSubVerb,
     channel: HlChannel,
     coin: Option<&'a [u8]>,
+    fast_book: bool,
     parts: &mut [&'a [u8]; 5],
 ) -> bool {
     if channel.per_coin() != coin.is_some() {
@@ -1637,9 +1649,40 @@ pub fn subscription_parts<'a>(
             parts[3] = b"";
         }
     }
-    parts[4] = b"\"}}";
+    parts[4] = if fast_book && matches!(channel, HlChannel::L2Book) {
+        b"\",\"fast\":true}}"
+    } else {
+        b"\"}}"
+    };
     true
 }
+
+/// FASTBOOK: whether a `subscriptionResponse` for an `l2Book` echoes
+/// `"fast":true`. The venue always echoes the field it applied (probed
+/// 2026-12-24: `"fast":false` on a plain subscribe), so an asked-for fast
+/// book that comes back without it was silently refused. Whitespace after
+/// the colon is tolerated.
+#[inline]
+#[must_use]
+pub fn sub_response_is_fast(payload: &[u8]) -> bool {
+    let Some(p) = find_field(payload, b"\"fast\":") else {
+        return false;
+    };
+    let p = skip_ws(payload, p);
+    payload.get(p..).is_some_and(|r| r.starts_with(b"true"))
+}
+
+/// FASTBOOK: after a connection on the fast `l2Book` failed (never
+/// verified, its book went quiet while the socket was alive, or the venue
+/// answered without the flag), later connections ask for the normal book
+/// for this long. The next RECONNECT past it asks for the fast one again;
+/// a healthy session on the normal book is never cut to retry.
+pub const HL_FAST_BOOK_RETRY_NS: u64 = 600_000_000_000;
+
+/// FASTBOOK: a stale book is the fast feed's own fault only when the
+/// socket still carried something this recently. A dead network silences
+/// every channel at once and says nothing about the feed.
+pub const HL_FAST_BOOK_ALIVE_NS: u64 = 10_000_000_000;
 
 /// FNV-1a 64-bit over the channel tag byte + coin bytes — a stable
 /// [`SubId`] for the `core_net::SubTable`. Global channels hash the
@@ -2324,7 +2367,58 @@ mod tests {
     /// The frame payload `subscription_parts` spells, laid end to end.
     fn spelled(verb: HlSubVerb, channel: HlChannel, coin: Option<&[u8]>) -> Option<Vec<u8>> {
         let mut parts: [&[u8]; 5] = [b""; 5];
-        subscription_parts(verb, channel, coin, &mut parts).then(|| parts.concat())
+        subscription_parts(verb, channel, coin, false, &mut parts).then(|| parts.concat())
+    }
+
+    /// The same with the fast book asked for.
+    fn spelled_fast(verb: HlSubVerb, channel: HlChannel, coin: Option<&[u8]>) -> Option<Vec<u8>> {
+        let mut parts: [&[u8]; 5] = [b""; 5];
+        subscription_parts(verb, channel, coin, true, &mut parts).then(|| parts.concat())
+    }
+
+    #[test]
+    fn fast_book_is_spelled_into_l2book_frames_only() {
+        assert_eq!(
+            spelled_fast(HlSubVerb::Subscribe, HlChannel::L2Book, Some(b"#330")).unwrap(),
+            br##"{"method":"subscribe","subscription":{"type":"l2Book","coin":"#330","fast":true}}"##
+        );
+        // The unsubscribe names the same object, or the venue finds none.
+        assert_eq!(
+            spelled_fast(HlSubVerb::Unsubscribe, HlChannel::L2Book, Some(b"#330")).unwrap(),
+            br##"{"method":"unsubscribe","subscription":{"type":"l2Book","coin":"#330","fast":true}}"##
+        );
+        // Every other channel is byte-identical with the flag up.
+        for ch in [HlChannel::Bbo, HlChannel::Trades, HlChannel::ActiveAssetCtx] {
+            assert_eq!(
+                spelled_fast(HlSubVerb::Subscribe, ch, Some(b"BTC")),
+                spelled(HlSubVerb::Subscribe, ch, Some(b"BTC"))
+            );
+        }
+        for ch in [HlChannel::AllMids, HlChannel::OutcomeMetaUpdates] {
+            assert_eq!(
+                spelled_fast(HlSubVerb::Subscribe, ch, None),
+                spelled(HlSubVerb::Subscribe, ch, None)
+            );
+        }
+        // The arity rule still holds.
+        assert!(spelled_fast(HlSubVerb::Subscribe, HlChannel::L2Book, None).is_none());
+    }
+
+    #[test]
+    fn the_fast_echo_is_read_and_its_absence_is_a_no() {
+        // Verbatim, 2026-12-24.
+        let yes = br##"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"#860030","nSigFigs":null,"mantissa":null,"fast":true}}}"##;
+        let no = br##"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"#860030","nSigFigs":null,"mantissa":null,"fast":false}}}"##;
+        assert!(sub_response_is_fast(yes));
+        assert!(!sub_response_is_fast(no));
+        assert!(sub_response_is_fast(br#"{"fast": true}"#), "a space after the colon");
+        assert!(!sub_response_is_fast(br#"{"fast":1}"#));
+        assert!(!sub_response_is_fast(br#"{"channel":"subscriptionResponse"}"#));
+        assert!(!sub_response_is_fast(b""));
+        assert!(!sub_response_is_fast(br#"{"fast":"#));
+        // Both are ordinary acks for the same row.
+        assert_eq!(parse_sub_response(yes), Some((HlChannel::L2Book, Some(&b"#860030"[..]))));
+        assert_eq!(parse_sub_response(no), Some((HlChannel::L2Book, Some(&b"#860030"[..]))));
     }
 
     #[test]
@@ -2411,12 +2505,14 @@ mod tests {
             HlSubVerb::Subscribe,
             HlChannel::Bbo,
             None,
+            false,
             &mut parts
         ));
         assert!(!subscription_parts(
             HlSubVerb::Subscribe,
             HlChannel::AllMids,
             Some(b"BTC"),
+            true,
             &mut parts
         ));
         assert_eq!(parts, [x; 5], "a refusal writes nothing");

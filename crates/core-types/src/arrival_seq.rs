@@ -93,6 +93,16 @@ impl ArrivalSeq {
         }
     }
 
+    /// Whether `key` is older than the newest tick sequenced here — what
+    /// [`Self::next`] would answer 0 to, asked without sequencing. For a
+    /// second VIEW of one book that must not put an older touch back in front
+    /// of consumers that read no ordinal (FASTBOOK).
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_older(&self, key: u64) -> bool {
+        key < self.last_key
+    }
+
     /// A venue's own reset signal for ONE instrument (HK36: a Bybit
     /// `orderbook.1` snapshot, which follows a venue restart that restarts
     /// `u` at 1): zero its clock, keep its ordinal — the
@@ -128,6 +138,9 @@ mod tests {
         assert_eq!(s.next(999), 0, "older: 0");
         assert_eq!(s.next(1_000), 3, "an older tick takes no ordinal");
         assert_eq!(s.next(1_001), 4);
+        assert!(s.is_older(1_000) && !s.is_older(1_001) && !s.is_older(1_002));
+        assert_eq!(s.next(1_001), 5, "asking takes no ordinal");
+        assert!(!ArrivalSeq::ZERO.is_older(0));
     }
 
     #[test]

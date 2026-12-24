@@ -17803,6 +17803,11 @@ fn gate96b(outcomes: bool) {
         }
     }
 
+    /// Warm-up rounds that let every answer land before the first read. One
+    /// was not enough on a loaded host: the answers came later than the wait,
+    /// rustls' record queue kept its first size (4) and doubled inside the
+    /// window — one 192 B call in 3 600 (2026-12-24, round 46).
+    const STALLS: u64 = 8;
     // One round: two ALO places, a modify and a cancel of orders from no
     // open batch — three posts; their answers and the two pushes back.
     // `named` counts the events naming the outcome variant's leg (XH4i).
@@ -17845,7 +17850,7 @@ fn gate96b(outcomes: bool) {
                 );
                 gw.turn();
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         while got < EVENTS_PER_ROUND {
             assert!(
@@ -17864,19 +17869,32 @@ fn gate96b(outcomes: bool) {
     let mut w = 0;
     while w < 50 {
         // The handshake's tail, session tickets and rustls' queues growing
-        // to their working size: the cold part (the first round stalls).
-        round(&mut gw, &mut eng, &mut kinds, &mut named, w == 0);
+        // to their working size: the cold part (the first rounds stall).
+        round(&mut gw, &mut eng, &mut kinds, &mut named, w < STALLS);
         w += 1;
     }
     let warm = kinds;
     let named_warm = named;
     let g = AllocGuard::new();
     let mut r = 0u64;
+    // Where each round ended: a red names the round and its size, so a
+    // one-off (a queue that grew) reads differently from a leak a round.
+    let mut ends_at = [(0u64, 0u64); ROUNDS as usize];
     while r < ROUNDS {
         round(&mut gw, &mut eng, &mut kinds, &mut named, false);
+        let (a, b, _) = g.delta();
+        ends_at[r as usize] = (a, b);
         r += 1;
     }
     let (allocs, bytes, _) = g.delta();
+    let mut odd = String::new();
+    let mut before = (0u64, 0u64);
+    for (i, &at) in ends_at.iter().enumerate() {
+        if at.0 - before.0 != RUSTLS_ALLOCS_PER_ROUND {
+            odd += &format!(" round {i}: {} calls {} B;", at.0 - before.0, at.1 - before.1);
+        }
+        before = at;
+    }
     let window = kinds;
     let named = named - named_warm;
     let posts = eng.stats.io()[0];
@@ -18053,7 +18071,7 @@ fn gate96b(outcomes: bool) {
         RUSTLS_ALLOCS_PER_ROUND * ROUNDS,
         "HL gateway round: {allocs} allocations ({bytes} B) over {ROUNDS} rounds — rustls' \
          buffered API accounts for exactly {RUSTLS_ALLOCS_PER_ROUND}/round (five sealed \
-         records out, seven opened in); anything above is the gateway's"
+         records out, seven opened in); anything above is the gateway's. Odd rounds:{odd}"
     );
     assert_eq!(
         sweep,

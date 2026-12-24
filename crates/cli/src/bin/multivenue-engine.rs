@@ -1743,6 +1743,14 @@ struct RunArgs {
     /// subscribed — it feeds the §6.2 staleness monitor.
     #[arg(long)]
     hl_coins: Option<String>,
+    /// FASTBOOK (2026-12-24): subscribe Hyperliquid's `l2Book` with the
+    /// venue's `"fast":true` — five levels a side about every 0.5 s,
+    /// against the whole book every ~18 s. Undocumented by the venue, so
+    /// off by default; on a refusal or a silent book the ingress returns to
+    /// the normal feed for ten minutes and says so
+    /// (`engine_ingress_hyperliquid_fast_book_{on,fallbacks_total}`).
+    #[arg(long)]
+    hl_fast_book: bool,
     /// VT2: repeatable `--stale-after-ms <venue>:<ms>` — per-venue
     /// tick staleness threshold overriding the measured defaults
     /// (`VenueId::default_stale_after_ms`: pm 1000, bn 1000, okx 400,
@@ -6028,6 +6036,7 @@ fn run(args: RunArgs) -> ExitCode {
                     .as_ref()
                     .is_some_and(|b| b.gateway_live().is_some()),
             stale_after_ms[core_types::VenueId::Hyperliquid as usize],
+            args.hl_fast_book,
             hl_prod,
             hl_event_prod,
             trade_prod,

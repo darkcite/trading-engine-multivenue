@@ -322,6 +322,24 @@ pub struct Driver {
     /// ([`compose_outcome`]). Boot-owned; zeroed per connection and when
     /// a family rolls or retires.
     own: Box<[OwnBbo]>,
+    /// FASTBOOK: the boot asked for the venue's fast `l2Book`
+    /// ([`Self::set_fast_book`]). `false` = every frame this driver ever
+    /// queues is byte-identical to the pre-FASTBOOK ingress.
+    fast_book: bool,
+    /// FASTBOOK: this connection's `l2Book` frames carry the flag. Fixed
+    /// per connection ([`Self::reset_for_reconnect`]) so an unsubscribe
+    /// names the object its subscribe did; dropped only when the venue
+    /// answers without the flag.
+    fast_on: bool,
+    /// FASTBOOK, per coin row: its last subscribe carried the flag and the
+    /// venue has not answered without it — so its unsubscribe carries it too,
+    /// whatever the venue granted the other rows.
+    fast_row: [bool; HL_MAX_COINS],
+    /// FASTBOOK: this connection's fast book went quiet on a live socket.
+    fast_failed: bool,
+    /// FASTBOOK: connections opened before this instant ask for the
+    /// normal book (0 = never failed).
+    fast_retry_at_ns: u64,
     /// Set once the post-upgrade subscribe frames have been queued.
     subscribed: bool,
     /// Set once every expected ack is in — `found & expected ==
@@ -401,6 +419,11 @@ impl Driver {
                 .into_boxed_slice(),
             // COPY: boot-time, one 40 B row per coin slot.
             own: vec![OwnBbo::NONE; HL_MAX_COINS].into_boxed_slice(),
+            fast_book: false,
+            fast_on: false,
+            fast_row: [false; HL_MAX_COINS],
+            fast_failed: false,
+            fast_retry_at_ns: 0,
             subscribed: false,
             verified: false,
             feed_clock: FeedClock::new(VenueId::Hyperliquid.default_stale_after_ms()),
@@ -433,6 +456,35 @@ impl Driver {
     /// member's window is known). Boot-time, before the first connect.
     pub fn set_hot_cell(&mut self, cell: Arc<core_time::HotCell>) {
         self.hot = Some(cell);
+    }
+
+    /// FASTBOOK (2026-12-24): ask for the venue's fast `l2Book` from the
+    /// next connection on. Boot-time; `false` is the default and changes
+    /// no byte on the wire.
+    pub fn set_fast_book(&mut self, on: bool) {
+        self.fast_book = on;
+    }
+
+    /// Whether this connection's book is the fast one.
+    #[inline]
+    #[must_use]
+    pub fn fast_book_on(&self) -> bool {
+        self.fast_on
+    }
+
+    /// FASTBOOK: choose the next connection's book, from how the last one
+    /// ended. A fast connection that never verified, or whose book went
+    /// quiet on a live socket, sends the next ones to the normal book for
+    /// [`crate::HL_FAST_BOOK_RETRY_NS`]. Runs BEFORE the per-connection
+    /// flags it reads are cleared.
+    fn choose_book(&mut self, now_ns: u64) {
+        if self.fast_on && (self.fast_failed || (self.subscribed && !self.verified)) {
+            self.fast_retry_at_ns = now_ns.saturating_add(crate::HL_FAST_BOOK_RETRY_NS);
+            self.roll_status.inc_fast_book_fallbacks();
+        }
+        self.fast_failed = false;
+        self.fast_on = self.fast_book && now_ns >= self.fast_retry_at_ns;
+        self.roll_status.set_fast_book_on(self.fast_on);
     }
 
     /// Whether the loop must not block now (T2T T1-b).
@@ -516,6 +568,7 @@ impl Driver {
     /// and returns how many — the caller logs them and re-discovers
     /// their successors ([`Self::rebind_dormant`]).
     pub fn reset_for_reconnect(&mut self, nonce_seed: u64) -> usize {
+        self.choose_book(now_ns());
         self.state = State::Connecting;
         self.rx.clear();
         self.tx.clear();
@@ -877,9 +930,10 @@ fn queue_one(
     verb: HlSubVerb,
     channel: HlChannel,
     coin: Option<&[u8]>,
+    fast_book: bool,
 ) -> io::Result<()> {
     let mut parts: [&[u8]; 5] = [b""; 5];
-    if !subscription_parts(verb, channel, coin, &mut parts) {
+    if !subscription_parts(verb, channel, coin, fast_book, &mut parts) {
         return Err(io::Error::other(
             "hl: coin presence disagrees with the channel",
         ));
@@ -890,7 +944,12 @@ fn queue_one(
 /// Queue the three per-coin channels for one coin — the roll's
 /// subscribe half.
 #[inline]
-fn queue_roll_subscribes(tx: &mut IoBuf, mask_counter: &mut u64, coin: &[u8]) -> io::Result<()> {
+fn queue_roll_subscribes(
+    tx: &mut IoBuf,
+    mask_counter: &mut u64,
+    coin: &[u8],
+    fast_book: bool,
+) -> io::Result<()> {
     let mut c = 0usize;
     while c < ROLL_CHANNELS.len() {
         queue_one(
@@ -899,6 +958,7 @@ fn queue_roll_subscribes(tx: &mut IoBuf, mask_counter: &mut u64, coin: &[u8]) ->
             HlSubVerb::Subscribe,
             ROLL_CHANNELS[c],
             Some(coin),
+            fast_book,
         )?;
         c += 1;
     }
@@ -1045,6 +1105,7 @@ fn perform_roll<C: Capture>(
                                 HlSubVerb::Unsubscribe,
                                 ROLL_CHANNELS[c],
                                 Some(coin),
+                                drv.fast_row[coin_idx[side] % HL_MAX_COINS],
                             )?;
                             c += 1;
                         }
@@ -1066,8 +1127,9 @@ fn perform_roll<C: Capture>(
         let mut side = 0usize;
         while side < 2 {
             if let Some((coin, _sym)) = drv.coins.get(coin_idx[side]) {
-                queue_roll_subscribes(&mut drv.tx, &mut drv.mask_counter, coin)?;
+                queue_roll_subscribes(&mut drv.tx, &mut drv.mask_counter, coin, drv.fast_on)?;
             }
+            drv.fast_row[coin_idx[side] % HL_MAX_COINS] = drv.fast_on;
             side += 1;
         }
         if let Some(row) = drv.families.get_mut(family_idx) {
@@ -1165,9 +1227,10 @@ pub fn roll_health<C: Capture>(
                 while side < 2 {
                     if let Some((coin, _sym)) = drv.coins.get(coin_idx[side]) {
                         if !coin.is_empty() {
-                            queue_roll_subscribes(&mut drv.tx, &mut drv.mask_counter, coin)?;
+                            queue_roll_subscribes(&mut drv.tx, &mut drv.mask_counter, coin, drv.fast_on)?;
                         }
                     }
+                    drv.fast_row[coin_idx[side] % HL_MAX_COINS] = drv.fast_on;
                     side += 1;
                 }
                 // The retry gets the whole budget again; a second
@@ -1197,6 +1260,8 @@ fn queue_subscribe_all(drv: &mut Driver) -> io::Result<()> {
     if drv.coins.is_empty() {
         return Err(io::Error::other("hl: no coins configured"));
     }
+    let fast = drv.fast_on;
+    drv.fast_row = [fast; HL_MAX_COINS];
     let mut i = 0;
     while i < drv.coins.len() {
         // Row `i` exists — bounded by the loop condition.
@@ -1215,22 +1280,23 @@ fn queue_subscribe_all(drv: &mut Driver) -> io::Result<()> {
         // `mask_counter`, fields disjoint from `coins`.
         let (tx, mc) = (&mut drv.tx, &mut drv.mask_counter);
         let sub = HlSubVerb::Subscribe;
-        queue_one(tx, mc, sub, HlChannel::Bbo, Some(coin))?;
-        queue_one(tx, mc, sub, HlChannel::L2Book, Some(coin))?;
-        queue_one(tx, mc, sub, HlChannel::Trades, Some(coin))?;
+        queue_one(tx, mc, sub, HlChannel::Bbo, Some(coin), fast)?;
+        queue_one(tx, mc, sub, HlChannel::L2Book, Some(coin), fast)?;
+        queue_one(tx, mc, sub, HlChannel::Trades, Some(coin), fast)?;
         if coin_wants_asset_ctx(coin) {
-            queue_one(tx, mc, sub, HlChannel::ActiveAssetCtx, Some(coin))?;
+            queue_one(tx, mc, sub, HlChannel::ActiveAssetCtx, Some(coin), fast)?;
         }
         i += 1;
     }
     let (tx, mc) = (&mut drv.tx, &mut drv.mask_counter);
-    queue_one(tx, mc, HlSubVerb::Subscribe, HlChannel::AllMids, None)?;
+    queue_one(tx, mc, HlSubVerb::Subscribe, HlChannel::AllMids, None, fast)?;
     queue_one(
         tx,
         mc,
         HlSubVerb::Subscribe,
         HlChannel::OutcomeMetaUpdates,
         None,
+        fast,
     )?;
     let (expected, expected_global) = expected_mask(&drv.coins);
     drv.expected = expected;
@@ -1291,6 +1357,13 @@ pub fn session_health(drv: &mut Driver, status: &IngressStatus, now_ns: u64) -> 
         // §6.2: staleness counts into gaps_total (no dedicated
         // counter — crate doc), and the session reconnects.
         status.inc_gaps();
+        // FASTBOOK: the book went quiet while the socket was alive — the
+        // fast feed's own fault; the next connection asks for the normal one.
+        if drv.fast_on
+            && now_ns.saturating_sub(drv.last_activity_ns) < crate::HL_FAST_BOOK_ALIVE_NS
+        {
+            drv.fast_failed = true;
+        }
         return Some(RunResult::Stale);
     }
     None
@@ -1355,6 +1428,8 @@ enum Dispatch {
         id: SubId,
         kind: HlSubKind,
         bit: AckBit,
+        /// FASTBOOK: an `l2Book` ack without the fast flag we asked for.
+        slow: bool,
     },
     /// Venue `error` frame — fatal (fail-fast).
     VenueError,
@@ -1682,6 +1757,11 @@ fn handle_data_frame<C: Capture>(
                         id: sub_id_of(channel, coin.unwrap_or(b"")),
                         kind: HlSubKind::from_channel(channel),
                         bit,
+                        // FASTBOOK: asked for, and not what the venue applied.
+                        slow: matches!(channel, HlChannel::L2Book)
+                            && matches!(bit, AckBit::Coin { coin_idx, .. }
+                                if drv.fast_row[usize::from(coin_idx) % HL_MAX_COINS])
+                            && !crate::sub_response_is_fast(payload),
                     },
                     None => Dispatch::Nothing,
                 },
@@ -2038,7 +2118,19 @@ fn handle_data_frame<C: Capture>(
                                     // the last order on it, and a touch that kept its old
                                     // price would be a ghost. Both sides empty, or a
                                     // crossed book (a settling instance), stays out.
+                                    // FASTBOOK: nor may a push that arrives
+                                    // behind a newer `bbo` put the older touch
+                                    // back. ~3 % of the fast pushes would
+                                    // (2026-12-24; none of the default ones),
+                                    // and the member and the paper law read no
+                                    // ordinal.
+                                    let late = outcome
+                                        && drv.coin_seq[coin_idx].is_older(f.ts_ns / 1_000_000);
+                                    if late {
+                                        drv.roll_status.inc_late_book_touches();
+                                    }
                                     let touch = outcome
+                                        && !late
                                         && (f.best_bid_px_1e6 > 0 || f.best_ask_px_1e6 > 0)
                                         && (f.best_bid_px_1e6 == 0
                                             || f.best_ask_px_1e6 == 0
@@ -2230,8 +2322,22 @@ fn handle_data_frame<C: Capture>(
             status.add_msgs(1);
             drv.roll_status.inc_trades_empty();
         }
-        Dispatch::SubAck { id, kind, bit } => {
+        Dispatch::SubAck { id, kind, bit, slow } => {
             status.add_msgs(1);
+            if slow {
+                if let AckBit::Coin { coin_idx, .. } = bit {
+                    drv.fast_row[usize::from(coin_idx) % HL_MAX_COINS] = false;
+                }
+                // The venue serves the normal book: the later rolls ask for
+                // it, and so do the next connections until the retry is due.
+                // One sweep's refusals are one fallback.
+                if drv.fast_on {
+                    drv.fast_on = false;
+                    drv.fast_retry_at_ns = now_ns().saturating_add(crate::HL_FAST_BOOK_RETRY_NS);
+                    drv.roll_status.inc_fast_book_fallbacks();
+                    drv.roll_status.set_fast_book_on(false);
+                }
+            }
             match bit {
                 AckBit::Coin {
                     bit,
@@ -3021,6 +3127,128 @@ mod tests {
         assert_eq!(status.gaps_total(), 1, "staleness counts into gaps_total");
     }
 
+    // ---- FASTBOOK (2026-12-24) -----------------------------------
+
+    /// The subscribe sweep one driver queues, unmasked.
+    fn sweep_of(fast: bool) -> Vec<u8> {
+        let mut d = new_driver();
+        d.set_fast_book(fast);
+        let _ = d.reset_for_reconnect(7);
+        queue_subscribe_all(&mut d).unwrap();
+        unmask_client_frames(d.tx.filled())
+    }
+
+    #[test]
+    fn fast_book_changes_the_l2book_frames_and_nothing_else() {
+        let (off, on) = (sweep_of(false), sweep_of(true));
+        // Off = the pre-FASTBOOK bytes: no flag anywhere.
+        assert!(memchr::memmem::find(&off, b"fast").is_none());
+        assert_eq!(memchr::memmem::find_iter(&on, br#""fast":true"#).count(), 2, "one per coin");
+        assert!(memchr::memmem::find(&on, br##"{"type":"l2Book","coin":"#330","fast":true}"##).is_some());
+        let (off, on) = (String::from_utf8(off).unwrap(), String::from_utf8(on).unwrap());
+        assert_eq!(on.replace(",\"fast\":true", ""), off);
+    }
+
+    #[test]
+    fn a_fast_connection_that_never_verified_falls_back_and_retries_later() {
+        let mut d = new_driver();
+        d.set_fast_book(true);
+        let _ = d.reset_for_reconnect(1);
+        assert!(d.fast_book_on() && d.roll_status.fast_book_on());
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 0);
+        // Subscribed, refused (a venue error, a close, a missing ack).
+        d.subscribed = true;
+        let t = now_ns();
+        let _ = d.reset_for_reconnect(2);
+        assert!(!d.fast_book_on() && !d.roll_status.fast_book_on());
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 1);
+        assert!(d.fast_retry_at_ns >= t + crate::HL_FAST_BOOK_RETRY_NS);
+        // A normal connection that fails is nobody's fast-feed fault.
+        d.subscribed = true;
+        let _ = d.reset_for_reconnect(3);
+        assert!(!d.fast_book_on());
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 1);
+        // Past the retry instant the next connection asks again.
+        d.fast_retry_at_ns = 1;
+        let _ = d.reset_for_reconnect(4);
+        assert!(d.fast_book_on());
+        // A verified connection that ends keeps the fast book.
+        d.subscribed = true;
+        d.verified = true;
+        let _ = d.reset_for_reconnect(5);
+        assert!(d.fast_book_on());
+        // A connect that failed before the subscribe says nothing either.
+        let _ = d.reset_for_reconnect(6);
+        assert!(d.fast_book_on());
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 1);
+    }
+
+    #[test]
+    fn a_quiet_fast_book_falls_back_only_when_the_socket_was_alive() {
+        for (alive, falls_back) in [(true, true), (false, false)] {
+            let status = IngressStatus::new();
+            let mut d = verified_driver();
+            d.set_fast_book(true);
+            d.fast_on = true;
+            let now = now_ns();
+            d.staleness.on_l2book(0, 1_000, now);
+            d.staleness.on_l2book(1, 1_000, now);
+            let later = now + crate::HL_STALENESS_BUDGET_NS + 1;
+            d.last_activity_ns = if alive { later - 1 } else { now };
+            assert_eq!(session_health(&mut d, &status, later), Some(RunResult::Stale));
+            let _ = d.reset_for_reconnect(9);
+            assert_eq!(d.fast_book_on(), !falls_back, "alive={alive}");
+            assert_eq!(d.roll_status.fast_book_fallbacks(), u64::from(falls_back));
+        }
+    }
+
+    #[test]
+    fn a_quiet_normal_book_is_no_fallback() {
+        let status = IngressStatus::new();
+        let mut d = verified_driver();
+        let now = now_ns();
+        let later = now + crate::HL_STALENESS_BUDGET_NS + 1;
+        d.last_activity_ns = later;
+        assert_eq!(session_health(&mut d, &status, later), Some(RunResult::Stale));
+        let _ = d.reset_for_reconnect(9);
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 0);
+    }
+
+    #[test]
+    fn an_ack_without_the_flag_is_a_refusal_the_session_survives() {
+        let mut t = TestTransport::with_capacity(8192);
+        let mut d = steady_driver();
+        d.set_fast_book(true);
+        d.fast_on = true;
+        d.fast_row = [true; HL_MAX_COINS];
+        let status = IngressStatus::new();
+        let (mut prod, _cons) = ring_pair();
+        inject_text(&mut t, br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC","nSigFigs":null,"mantissa":null,"fast":true}}}"#);
+        drive_one(&mut t, &mut d, b"h", b"/", &mut prod, &status, &mut NullCapture).unwrap();
+        assert!(d.fast_book_on(), "granted");
+        inject_text(&mut t, br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"bbo","coin":"BTC"}}}"#);
+        drive_one(&mut t, &mut d, b"h", b"/", &mut prod, &status, &mut NullCapture).unwrap();
+        assert!(d.fast_book_on(), "a bbo ack carries no flag and means nothing");
+        // Two refusals in one sweep are one fallback.
+        for body in [
+            &br##"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"#330","nSigFigs":null,"mantissa":null,"fast":false}}}"##[..],
+            &br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC","nSigFigs":null,"mantissa":null,"fast":false}}}"#[..],
+        ] {
+            inject_text(&mut t, body);
+            drive_one(&mut t, &mut d, b"h", b"/", &mut prod, &status, &mut NullCapture).unwrap();
+        }
+        assert!(!d.fast_book_on() && !d.roll_status.fast_book_on());
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 1);
+        assert_eq!(d.found.count_ones(), 3, "every ack still counts");
+        // Each row remembers what IT was granted, for its unsubscribe.
+        let refused = d.fast_row.iter().filter(|f| !**f).count();
+        assert_eq!(refused, 2);
+        assert_eq!(status.parse_errors_total(), 0);
+        let _ = d.reset_for_reconnect(3);
+        assert!(!d.fast_book_on(), "the retry is not due");
+        assert_eq!(d.roll_status.fast_book_fallbacks(), 1, "counted once");
+    }
+
     /// T2T T1-b: inside the window a step reads once, publishes what
     /// landed and asks to be driven again (a burst still arriving is parsed
     /// wave by wave); outside it, a step reads until the transport would
@@ -3325,7 +3553,8 @@ mod tests {
     /// HK32: a tick OLDER than its coin's newest carries 0 — `Stale` at
     /// every book, one that missed the newest tick included — takes no
     /// ordinal and is counted on `seq_regressions_total`; an outcome
-    /// leg's `l2Book` touch older than its `bbo` is one too. Old law: the
+    /// leg's `l2Book` touch older than its `bbo` is not published at all
+    /// (`late_book_touches`). Old law: the
     /// low-32-bit stamp, so a book that missed the newest applied the
     /// older touch, and nothing was counted.
     #[test]
@@ -3350,9 +3579,15 @@ mod tests {
         assert_eq!(book.gaps(), 0, "the older tick took no ordinal");
         assert_eq!(r.status.seq_regressions_total(), 1);
         let b = r.feed(&bbo_frame("#330", T0 + 5, "0.4", "0.6"));
+        // FASTBOOK: a book push behind the leg's newer `bbo` publishes no
+        // tick at all — consumers that read no ordinal never see it.
         let l2 = r.feed(&l2book_frame("#330", T0, "0.4", "0.5"));
-        assert_eq!((b[0].venue_seq, l2[0].venue_seq), (1, 0));
-        assert_eq!(r.status.seq_regressions_total(), 2);
+        assert_eq!((b[0].venue_seq, l2.len()), (1, 0));
+        assert_eq!(r.status.seq_regressions_total(), 1);
+        assert_eq!(r.d.roll_status.late_book_touches(), 1);
+        let l2 = r.feed(&l2book_frame("#330", T0 + 5, "0.4", "0.5"));
+        assert_eq!(l2[0].venue_seq, 2, "the same block's book still wins it");
+        assert_eq!(r.d.roll_status.late_book_touches(), 1);
     }
 
     /// HK32: each coin counts from 1 on its own, and a one-sided outcome
@@ -4818,20 +5053,22 @@ mod tests {
         assert!(d.is_verified());
 
         // The perp and the daily's two rows publish; 2649's rows fall
-        // silent at their expiry.
-        let fresh = t0 + 10_500_000_000;
+        // silent at their expiry. Times in budgets, not
+        // literal seconds.
+        let b = crate::HL_STALENESS_BUDGET_NS;
+        let fresh = t0 + b + 500_000_000;
         for row in [0usize, 3, 4] {
             d.staleness.on_l2book(row, 1, fresh);
         }
         assert_eq!(
-            session_health(&mut d, &status, t0 + 11_000_000_000),
+            session_health(&mut d, &status, t0 + b + 1_000_000_000),
             None,
             "an expired instance's silence never trips the session"
         );
         assert_eq!(status.gaps_total(), 0);
         // A live row going silent still does.
         assert_eq!(
-            session_health(&mut d, &status, t0 + 21_000_000_000),
+            session_health(&mut d, &status, fresh + b + 500_000_000),
             Some(RunResult::Stale)
         );
     }
