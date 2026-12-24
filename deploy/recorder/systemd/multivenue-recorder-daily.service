@@ -1,0 +1,22 @@
+# Pack the closed run directories and keep the disk from filling
+# (deploy/recorder/recorder-daily.sh). A failed state needs the operator.
+[Unit]
+Description=multivenue recorder — pack the closed days
+
+[Service]
+Type=oneshot
+User=mv
+Group=mv
+Environment=HOME=/home/mv
+ExecStart=/opt/multivenue/current/deploy/recorder/recorder-daily.sh
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=6h
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/mv/multivenue
+PrivateTmp=yes
+PrivateNetwork=yes
+UMask=0077
+StandardOutput=append:/home/mv/multivenue/logs/systemd/daily.out.log
+StandardError=append:/home/mv/multivenue/logs/systemd/daily.err.log

@@ -1,0 +1,12 @@
+# 00:22 UTC: a quarter of an hour after the roll closed the day's directory.
+[Unit]
+Description=multivenue recorder — daily pack (00:22 UTC)
+
+[Timer]
+OnCalendar=*-*-* 00:22:00 UTC
+AccuracySec=1min
+Persistent=true
+Unit=multivenue-recorder-daily.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+# keep.conf — how long a recorder host keeps its data (recorder-daily.sh).
+# At about 35 GB raw and 6.4 GB packed a weekday these fit a 360 GB disk.
+# Raw run directories, once packed:
+RAW_HOURS=72
+# Packed days, once pulled home (a day never pulled is never deleted):
+KEEP_DAYS=30
+# Under this much room both waits above are dropped:
+MIN_FREE_GIB=25
+ZSTD_LEVEL=3

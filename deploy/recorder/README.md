@@ -10,7 +10,11 @@ no key is read — a key in the environment refuses the boot
 | `recorder-wrapper.sh` | stays in the release tree |
 | `recorder.env.template` | `~mv/multivenue/recorder.env` |
 | `universe.toml.recorder` | `~mv/multivenue/universe.toml`, then edited |
+| `keep.conf.template` | `~mv/multivenue/keep.conf` |
 | `systemd/*` | `/etc/systemd/system/` |
+| `host-setup.sh` | run once as root, from the release tree |
+| `recorder-daily.sh` | stays in the release tree; the daily timer runs it |
+| `recorder-pull.sh` | runs at home, over ssh |
 
 ## Build
 
@@ -24,33 +28,49 @@ and exits 78 on every other one; the wrapper asks it first.
 
 ## Host
 
-Ubuntu 24.04 (systemd 254 or newer) with chrony. Do not run
-`deploy/ec2-pmj/host-setup.sh` here: it installs and, on a second run, enables
-that host's timers, one of which archives and deletes old run directories.
+Ubuntu 24.04 (systemd 254 or newer). Put the release tree at
+`/opt/multivenue/<name>`, owned by root, then as root:
 
-    useradd --create-home --shell /usr/sbin/nologin mv
-    install -d -o mv -g mv -m 0700 /home/mv/multivenue \
-      /home/mv/multivenue/logs /home/mv/multivenue/logs/systemd
-    install -o mv -g mv -m 0600 /dev/null /home/mv/multivenue/logs/systemd/recorder.out.log
-    install -o mv -g mv -m 0600 /dev/null /home/mv/multivenue/logs/systemd/recorder.err.log
+    deploy/recorder/host-setup.sh            # installs, starts nothing
+    # read ~mv/multivenue/{recorder.env,universe.toml,keep.conf}
+    deploy/recorder/host-setup.sh --check    # what is and is not there
+    deploy/recorder/host-setup.sh --start
 
-The two empty logs come first on purpose: systemd would create them as root.
-Put the release tree at `/opt/multivenue/<name>`, owned by root, and point the
-link `/opt/multivenue/current` at it.
+It makes the user `mv` (no login), its directories and the empty log files
+(systemd would create those as root), installs zstd, chrony and the units, and
+points `/opt/multivenue/current` at the tree. Run again it overwrites none of
+the three files above. It refuses a key in its environment.
 
-    systemctl enable --now multivenue-recorder.service
-    systemctl enable --now multivenue-recorder-roll.timer
+Do not run `deploy/ec2-pmj/host-setup.sh` here: it installs and, on a second
+run, enables that host's timers, one of which archives and deletes old run
+directories.
 
 `/state` answers on `127.0.0.1:9191`. The roll timer restarts the recorder at
 00:07 UTC, which closes the day's run directory; the gap is the boot time.
 
 ## Storage
 
-Nothing here deletes or compresses data. `scripts/retention.sh` is written for
-macOS (zsh, `df -g`); its Linux port is `retention_sweep` inside
-`deploy/ec2-pmj/pmj-daily.sh`, tied to that host's daily lane. Before a long
-run, lift that function into a script here, or size the disk for the whole
-period and pull closed run directories off the host by hand.
+`recorder-daily.sh` runs at 00:22 UTC. It packs every closed run directory with
+zstd, reads the pack back against the directory, and writes its sha256. What it
+deletes, and when (`keep.conf`):
+
+| | Goes when | Never without |
+|---|---|---|
+| A raw run directory | 72 hours old | a pack whose checksum still holds |
+| A packed day | 30 days old | the note that a checked copy is at home |
+
+Under `MIN_FREE_GIB` both waits are dropped, but not the last column: a day that
+was never pulled is never deleted, and the unit fails instead
+(`systemctl --failed`).
+
+At home, once a day:
+
+    NOTIFY=scripts/notify-send.sh deploy/recorder/recorder-pull.sh <host> <dir>
+
+It takes the packs that are not here yet, goes on after a cut, checks each one
+and only then leaves the note on the host. The ssh login needs
+`sudo -n -u mv`, or to be root. A host that is down makes it fail, so with
+`NOTIFY` set it is also the daily sign of life.
 
 ## Checked, and not checked
 
@@ -58,7 +78,10 @@ period and pull closed run directories off the host by hand.
   signing verbs), a failed boot leaving no run directory, the engine loop with
   no member draining 1,000 ticks and stopping on shutdown (a unit test), and
   no signing or order-encoding symbol in the release binary (`nm`).
-- NOT checked: a complete boot and a run on live public feeds from Linux, and
+- Checked by `claude-worker/tests/test_recorder_sh.py`: the three host scripts on
+  a seeded tree, among them that a damaged pack, a wrong note and a full disk
+  each delete nothing that has no second copy.
+- NOT checked: `host-setup.sh` on a real Ubuntu host; a complete boot and a run on live public feeds from Linux, and
   `capture-catalog` over what it writes. Do one of at most two
   hours before trusting a recorder host, and compare its tick counts with the
   Mac's run of the same window.
