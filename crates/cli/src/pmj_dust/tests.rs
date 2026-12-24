@@ -2440,7 +2440,11 @@ fn the_wrapper_hands_the_binary_its_allowlist_and_nothing_else() {
         let mut argv = String::new();
         for l in text.lines() {
             if let Some((k, v)) = l.strip_prefix("ENV ").and_then(|kv| kv.split_once('=')) {
-                env.insert(k.to_string(), v.to_string());
+                // The stand-in lists its environment through awk, and gawk adds
+                // these two to its own.
+                if !matches!(k, "AWKPATH" | "AWKLIBPATH") {
+                    env.insert(k.to_string(), v.to_string());
+                }
             }
             if let Some(a) = l.strip_prefix("ARGS") {
                 argv = a.trim().to_string();

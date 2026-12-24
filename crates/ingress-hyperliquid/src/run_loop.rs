@@ -2120,10 +2120,10 @@ fn handle_data_frame<C: Capture>(
                                     // crossed book (a settling instance), stays out.
                                     // FASTBOOK: nor may a push that arrives
                                     // behind a newer `bbo` put the older touch
-                                    // back. ~3 % of the fast pushes would
-                                    // (2026-12-24; none of the default ones),
-                                    // and the member and the paper law read no
-                                    // ordinal.
+                                    // back: the member and the paper law read
+                                    // no ordinal. Not seen on one connection
+                                    // (22 min live, 2026-12-24); between two
+                                    // connections 2.5 % of the pushes did.
                                     let late = outcome
                                         && drv.coin_seq[coin_idx].is_older(f.ts_ns / 1_000_000);
                                     if late {

@@ -58,6 +58,12 @@ jobs:
           echo "${NEXTEST_SHA256}  nextest.tgz" | sha256sum -c -
           tar -xzf nextest.tgz -C "$HOME/.cargo/bin"
           rm nextest.tgz
+      - name: localhost is 127.0.0.1 first (the tests' own servers listen on IPv4)
+        run: |
+          echo 'precedence ::ffff:0:0/96 100' | sudo tee -a /etc/gai.conf
+          sudo sed -i '/^::1/s/[[:space:]]localhost\b//' /etc/hosts
+          getent ahosts localhost
+          [ "$(getent ahosts localhost | awk 'NR == 1 { print $1 }')" = 127.0.0.1 ]
       - name: zsh (the wrapper tests skip without it)
         run: sudo apt-get update -q && sudo apt-get install -y -q zsh
       - run: cargo nextest run --workspace --no-fail-fast
@@ -68,6 +74,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
+      - name: localhost is 127.0.0.1 first (the tests' own servers listen on IPv4)
+        run: |
+          echo 'precedence ::ffff:0:0/96 100' | sudo tee -a /etc/gai.conf
+          sudo sed -i '/^::1/s/[[:space:]]localhost\b//' /etc/hosts
+          getent ahosts localhost
+          [ "$(getent ahosts localhost | awk 'NR == 1 { print $1 }')" = 127.0.0.1 ]
       - run: make alloc-assert
 
   worker:

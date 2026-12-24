@@ -20014,9 +20014,10 @@ session on the normal book is never cut to retry.
 - An outcome leg's touch is also published from its `l2Book`, so a member sees
   more ticks. A fill record made on one book is not the other's.
 - **A push that arrives behind a newer `bbo` publishes no touch** (its ladder is
-  still captured): 5.7 % of the fast pushes on outcome legs came late in a
-  30-minute capture and 3.0 % would have put an older price back, where none of
-  612 default pushes did. `engine_ingress_hyperliquid_late_book_touches_total`.
+  still captured). A guard, not a cure: on the engine's one connection none came
+  late in 22 live minutes, but between two connections 5.4 % did, and nothing in
+  the venue's documents promises the order.
+  `engine_ingress_hyperliquid_late_book_touches_total`.
 
 ### Rollback
 
