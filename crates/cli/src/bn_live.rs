@@ -139,6 +139,14 @@ pub struct BnBoot {
     pub boot_rows: Vec<BnBootRow>,
 }
 
+impl BnBoot {
+    /// The arm's bound instrument table.
+    #[must_use]
+    pub fn inst(&self) -> &InstTable {
+        self.arm.inst()
+    }
+}
+
 /// **PB8 — the router owner tag** (OD-5, defence in depth): every Binance
 /// instrument row is bound `owned_by(owner)`, so another slot's LIVE order
 /// on it is refused by the router (`InstRefusal::Foreign` →

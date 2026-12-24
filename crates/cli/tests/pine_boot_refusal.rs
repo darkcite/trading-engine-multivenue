@@ -7,6 +7,9 @@
 //! `strategy-mask` still resolves the name for the wrapper. Before the fix the set arm dropped slot 8 silently (`ai+pine` booted
 //! as `ai`).
 
+// The recorder build refuses every one of these with its own words.
+#![cfg(not(feature = "profile-recorder"))]
+
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_multivenue-engine");

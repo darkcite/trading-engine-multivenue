@@ -1,0 +1,8 @@
+# Close the running capture directory: restart the recorder once a day so each
+# run directory is a bounded, closed unit that can be compressed and pulled.
+[Unit]
+Description=multivenue recorder — close the day's run directory
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart multivenue-recorder.service

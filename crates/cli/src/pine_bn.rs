@@ -33,7 +33,9 @@
 //!   carries the artifact key it judges, without a code.
 
 use core_types::{SymbolId, VenueId};
+#[cfg(feature = "arm-binance")]
 use exec_binance::gateway::BnBootRow;
+#[cfg(feature = "arm-binance")]
 use exec_binance::inst::{InstTable, INST_LIVE, PRODUCT_USDM, ROW_NONE};
 use ingress_binance::discovery::{BnContractType, BnSymbolRow};
 use strategy_pine::PineSymbolFacts;
@@ -181,11 +183,32 @@ pub fn live_facts(
     }
 }
 
+/// The arm's D19 row: none without the arm.
+#[cfg(not(feature = "arm-binance"))]
+pub use crate::bn_live::{BnBootRow, InstTable};
+
+/// Unreachable without the Binance arm: no [`InstTable`] exists.
+///
+/// # Errors
+/// Never returns.
+#[cfg(not(feature = "arm-binance"))]
+pub fn check_facts_against_arm(_symbols: &[PineSymbolFacts], inst: &InstTable) -> Result<(), String> {
+    match *inst {}
+}
+
+/// Unreachable without the Binance arm: no [`InstTable`] exists.
+#[cfg(not(feature = "arm-binance"))]
+#[must_use]
+pub fn live_rows_from_bn(_rows: &[BnBootRow], inst: &InstTable) -> Vec<LiveBootRow> {
+    match *inst {}
+}
+
 /// **PB1 (I-PB1)** — after the arm boots: every Binance symbol's facts equal this boot's bound
 /// row in the arm (pin:pb1-arm-compare-fields). Boot only.
 ///
 /// # Errors
 /// `6013` naming the symbol and the first field that differs.
+#[cfg(feature = "arm-binance")]
 pub fn check_facts_against_arm(
     symbols: &[PineSymbolFacts],
     inst: &InstTable,
@@ -231,6 +254,7 @@ pub fn check_facts_against_arm(
 /// **PB5** — the gateway's D19 snapshot (`BnBoot::boot_rows`, row order) as PL3's rows, each
 /// under its bound row's engine symbol (pin:pb5-swept-is-ready, pin:pb5-unbound-row-skipped).
 /// Boot only.
+#[cfg(feature = "arm-binance")]
 #[must_use]
 pub fn live_rows_from_bn(rows: &[BnBootRow], inst: &InstTable) -> Vec<LiveBootRow> {
     let mut out = Vec::with_capacity(rows.len());

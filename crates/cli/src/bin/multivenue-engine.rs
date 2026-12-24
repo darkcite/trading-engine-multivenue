@@ -25,6 +25,13 @@
 //!   its own `HYPERLIQUID_TESTNET_*` variables and refuses any
 //!   configuration that is not the testnet host + testnet source.
 
+// The recorder build drops the live-order branch and the signing verbs at
+// their call sites; what only they reach is dead there, by design.
+#![cfg_attr(
+    feature = "profile-recorder",
+    allow(dead_code, unused_imports, unused_variables, unused_mut, unused_macros, unused_assignments)
+)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -35,11 +42,15 @@ use cli::{
     boot_info, engine_loop_ev_full, engine_loop_rule_tree_full, engine_loop_set_full,
     install_sigint_handler, join_reverse, spawn_binance, spawn_deribit, spawn_hyperliquid,
     spawn_okx, spawn_polymarket, spawn_rpc, state_writer, Consumers, EngineConfig,
-    EngineLoopResult, LatencyDump, LiveDispatcher, Observability, Rings, StrategyPair, WssEndpoint,
+    EngineLoopResult, LatencyDump, Observability, Rings, StrategyPair, WssEndpoint,
     SHUTDOWN,
 };
-use core_config::{Config, Secrets};
+use core_config::Config;
 use core_net::TlsTransport;
+#[cfg(feature = "arm-polymarket")]
+use cli::LiveDispatcher;
+#[cfg(not(feature = "profile-recorder"))]
+use core_config::Secrets;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -1246,6 +1257,7 @@ struct BnFeesArgs {
     n: u64,
 }
 
+#[cfg(feature = "arm-binance")]
 fn bn_fees(args: &BnFeesArgs) -> ExitCode {
     match cli::bn_fees::run(&args.dirs, args.n) {
         Ok(m) => {
@@ -1257,6 +1269,12 @@ fn bn_fees(args: &BnFeesArgs) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Built without `arm-binance`: the verb refuses.
+#[cfg(not(feature = "arm-binance"))]
+fn bn_fees(_args: &BnFeesArgs) -> ExitCode {
+    not_in_build("Binance order arm", "arm-binance")
 }
 
 #[derive(Debug, Parser)]
@@ -2015,6 +2033,9 @@ fn main() -> ExitCode {
         Cmd::StrategyMask(args) => strategy_mask(&args),
         Cmd::Run(args) => {
             init_tracing();
+            if let Some(code) = recorder_refusal(&args) {
+                return code;
+            }
             if let Some(code) = pine_refusal(&args.strategy, args.pine.is_some()) {
                 return code;
             }
@@ -2056,33 +2077,40 @@ fn main() -> ExitCode {
             init_tracing_stderr();
             audit_pnl(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::BnFees(args) => {
             // JSON lines only on stdout.
             init_tracing_stderr();
             bn_fees(&args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::ExecSmoke(args) => {
             // Same law again: one line of JSON on stdout for CI, the
             // human report on stderr.
             init_tracing_stderr();
             exec_smoke(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::EvmTestnet(args) => {
             init_tracing_stderr();
             evm_testnet(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::EvmLive(args) => {
             init_tracing_stderr();
             evm_live(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::HypercallLive(args) => {
             init_tracing_stderr();
             hypercall_live(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::XmmPreflight(args) => {
             init_tracing_stderr();
             xmm_preflight(args)
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::HlOutcomeProbe(args) => {
             // JSON lines only on stdout.
             init_tracing_stderr();
@@ -2112,6 +2140,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(not(feature = "profile-recorder"))]
         Cmd::PmExec(args) => {
             let r = if args.key_check {
                 cli::pm15_live::key_check(TlsTransport::default_client_config())
@@ -2131,71 +2160,27 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Cmd::PmjExec(args) => {
-            // `HOME`, read once (PMJ J17: `~/multivenue`; empty is unset).
-            let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
-            let r = if args.key_check {
-                cli::pmj_exec::key_check(
-                    TlsTransport::default_client_config(),
-                    args.pmj.as_deref(),
-                    args.cap_day_usd_1e6,
-                    args.exec.as_deref(),
-                    home.as_deref(),
-                )
-                .map_err(|e| (e.exit_code(), e.to_string()))
-            } else if args.dust_probe {
-                cli::pmj_exec::dust_probe(args.exec.as_deref(), home.as_deref())
-                    .map_err(|e| (cli::pmj_exec::EXIT_REFUSED, e))
-            } else {
-                cli::pmj_exec::self_test().map_err(|e| (cli::pmj_exec::EXIT_REFUSED, e))
-            };
-            match r {
-                Ok(tell) => {
-                    println!("{tell}");
-                    ExitCode::SUCCESS
-                }
-                Err((code, reason)) => {
-                    eprintln!("pmj-exec: {reason}");
-                    ExitCode::from(code)
-                }
-            }
-        }
-        Cmd::PmjDust(args) => {
-            let a = cli::pmj_dust::DustArgs {
-                battery: args.battery.clone(),
-                orders: args.orders,
-                path: args.path.clone(),
-                dry_run: args.dry_run,
-                seed: args.seed,
-                pmj: args.pmj.clone(),
-            };
-            match cli::pmj_dust::run(&a, TlsTransport::default_client_config()) {
-                Ok(tell) => {
-                    println!("{tell}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("pmj-dust: {e}");
-                    ExitCode::from(e.exit_code())
-                }
-            }
-        }
-        Cmd::Pm15PolyboltProbe(args) => {
-            // JSON lines only on stdout.
-            init_tracing_stderr();
-            let assets: Vec<String> = args
-                .assets
-                .split(',')
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty())
-                .collect();
-            match cli::pm15_polybolt::run(&assets, args.seconds) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("pm15-polybolt-probe: {e}");
-                    ExitCode::from(78)
-                }
-            }
+        #[cfg(not(feature = "profile-recorder"))]
+        Cmd::PmjExec(args) => pmj_exec_verb(args),
+        #[cfg(not(feature = "profile-recorder"))]
+        Cmd::PmjDust(args) => pmj_dust_verb(args),
+        #[cfg(not(feature = "profile-recorder"))]
+        Cmd::Pm15PolyboltProbe(args) => pm15_polybolt_verb(args),
+        // The recorder build: every verb that signs or needs an account.
+        #[cfg(feature = "profile-recorder")]
+        Cmd::BnFees(_)
+        | Cmd::ExecSmoke(_)
+        | Cmd::EvmTestnet(_)
+        | Cmd::EvmLive(_)
+        | Cmd::HypercallLive(_)
+        | Cmd::XmmPreflight(_)
+        | Cmd::HlOutcomeProbe(_)
+        | Cmd::PmExec(_)
+        | Cmd::PmjExec(_)
+        | Cmd::PmjDust(_)
+        | Cmd::Pm15PolyboltProbe(_) => {
+            eprintln!("{}", cli::absent::refusal("order path at all (recorder)", "full"));
+            ExitCode::from(78)
         }
         Cmd::Pm15Probe(args) => {
             // JSON lines only on stdout.
@@ -2215,6 +2200,135 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+#[cfg(feature = "arm-jupiter")]
+fn pmj_exec_verb(args: PmjExecArgs) -> ExitCode {
+    // `HOME`, read once (PMJ J17: `~/multivenue`; empty is unset).
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let r = if args.key_check {
+        cli::pmj_exec::key_check(
+            TlsTransport::default_client_config(),
+            args.pmj.as_deref(),
+            args.cap_day_usd_1e6,
+            args.exec.as_deref(),
+            home.as_deref(),
+        )
+        .map_err(|e| (e.exit_code(), e.to_string()))
+    } else if args.dust_probe {
+        cli::pmj_exec::dust_probe(args.exec.as_deref(), home.as_deref())
+            .map_err(|e| (cli::pmj_exec::EXIT_REFUSED, e))
+    } else {
+        cli::pmj_exec::self_test().map_err(|e| (cli::pmj_exec::EXIT_REFUSED, e))
+    };
+    match r {
+        Ok(tell) => {
+            println!("{tell}");
+            ExitCode::SUCCESS
+        }
+        Err((code, reason)) => {
+            eprintln!("pmj-exec: {reason}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+/// Built without `arm-jupiter`: the verb refuses.
+#[cfg(not(feature = "arm-jupiter"))]
+fn pmj_exec_verb(_args: PmjExecArgs) -> ExitCode {
+    not_in_build("Jupiter order arm", "arm-jupiter")
+}
+
+#[cfg(feature = "arm-jupiter")]
+fn pmj_dust_verb(args: PmjDustArgs) -> ExitCode {
+    let a = cli::pmj_dust::DustArgs {
+        battery: args.battery.clone(),
+        orders: args.orders,
+        path: args.path.clone(),
+        dry_run: args.dry_run,
+        seed: args.seed,
+        pmj: args.pmj.clone(),
+    };
+    match cli::pmj_dust::run(&a, TlsTransport::default_client_config()) {
+        Ok(tell) => {
+            println!("{tell}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("pmj-dust: {e}");
+            ExitCode::from(e.exit_code())
+        }
+    }
+}
+
+/// Built without `arm-jupiter`: the verb refuses.
+#[cfg(not(feature = "arm-jupiter"))]
+fn pmj_dust_verb(_args: PmjDustArgs) -> ExitCode {
+    not_in_build("Jupiter order arm", "arm-jupiter")
+}
+
+#[cfg(feature = "arm-polymarket")]
+fn pm15_polybolt_verb(args: Pm15ProbeArgs) -> ExitCode {
+    // JSON lines only on stdout.
+    init_tracing_stderr();
+    let assets: Vec<String> = args
+        .assets
+        .split(',')
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    match cli::pm15_polybolt::run(&assets, args.seconds) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pm15-polybolt-probe: {e}");
+            ExitCode::from(78)
+        }
+    }
+}
+
+/// Built without `arm-polymarket`: the verb refuses.
+#[cfg(not(feature = "arm-polymarket"))]
+fn pm15_polybolt_verb(_args: Pm15ProbeArgs) -> ExitCode {
+    not_in_build("Polymarket order arm", "arm-polymarket")
+}
+
+/// `exec-smoke --binance-probe <which>`.
+#[cfg(feature = "arm-binance")]
+fn exec_binance_probe(which: &str, args: &ExecSmokeArgs) -> ExitCode {
+    // A SIGINT/SIGTERM stops the probes and still runs their end (the
+    // probe's orders cancelled, the account read; spot's places none).
+    if let Err(e) = cli::sigint::install_sigint_handler() {
+        error!("exec-smoke --binance-probe: the signal handler: {e}");
+        return ExitCode::from(1);
+    }
+    let tls = TlsTransport::default_client_config();
+    let code = match which {
+        "spot" => cli::bn_probe::run_spot(tls),
+        "options" => cli::bn_probe::run_options(tls),
+        "equity" => cli::bn_probe::run_equity(tls, args.bn_stream_confirm),
+        _ => cli::bn_probe::run(tls),
+    };
+    ExitCode::from(code)
+}
+
+/// Built without `arm-binance`: the verb refuses.
+#[cfg(not(feature = "arm-binance"))]
+fn exec_binance_probe(_which: &str, _args: &ExecSmokeArgs) -> ExitCode {
+    not_in_build("Binance order arm", "arm-binance")
+}
+
+/// Build profiles: an operator verb whose order arm is not in this binary.
+/// Exit 78, the refusal code of every arming check.
+#[cfg(any(
+    not(feature = "arm-binance"),
+    not(feature = "arm-hypercall"),
+    not(feature = "arm-hyperevm"),
+    not(feature = "arm-jupiter"),
+    not(feature = "arm-polymarket")
+))]
+fn not_in_build(arm: &str, feature: &str) -> ExitCode {
+    eprintln!("{}", cli::absent::refusal(arm, feature));
+    ExitCode::from(78)
 }
 
 /// PVM impl-08 (F19 both ways, risk-policy "PVM — slot 8, paper only"):
@@ -2242,6 +2356,20 @@ fn pine_refusal(strategy: &str, pine: bool) -> Option<ExitCode> {
 /// S16-1c: `strategy-mask` — `strategy_set::parse_strategy` for the
 /// launchd wrapper (the `Cmd` variant's docs).
 fn strategy_mask(args: &StrategyMaskArgs) -> ExitCode {
+    // The recorder build knows one name; the full grammar refuses it, so
+    // the wrapper tells the two builds apart by this line alone.
+    if cli::recorder::BUILD {
+        return match cli::recorder::check_flags(&args.strategy, &[]) {
+            Ok(()) => {
+                println!("0\t{}", cli::recorder::STRATEGY);
+                ExitCode::SUCCESS
+            }
+            Err(reason) => {
+                eprintln!("strategy-mask: {reason}");
+                ExitCode::from(78)
+            }
+        };
+    }
     match strategy_set::parse_strategy(&args.strategy) {
         Ok(mask) => {
             println!("{mask}\t{}", strategy_set::MaskNames(mask));
@@ -2341,6 +2469,7 @@ fn xmm_preflight(args: XmmPreflightArgs) -> ExitCode {
 /// HC9: the `hypercall-live` verbs (`exec_hypercall::smoke`). Exit 0
 /// PASS, 1 FAIL, 2 refused (no `--confirm`, or a configuration that
 /// does not build).
+#[cfg(feature = "arm-hypercall")]
 fn hypercall_live(args: HypercallLiveArgs) -> ExitCode {
     use exec_hypercall::smoke;
     let cfg = match exec_hypercall::HcExecConfig::from_env() {
@@ -2407,8 +2536,15 @@ fn hypercall_live(args: HypercallLiveArgs) -> ExitCode {
     ExitCode::from(v.code())
 }
 
+/// Built without `arm-hypercall`: the verb refuses.
+#[cfg(not(feature = "arm-hypercall"))]
+fn hypercall_live(_args: HypercallLiveArgs) -> ExitCode {
+    not_in_build("Hypercall order arm", "arm-hypercall")
+}
+
 /// HYPARB L1: the `evm-live` verbs. Exit 0 only when the verb did what
 /// it says (`status`: every check held; `swap`: mined without a revert).
+#[cfg(feature = "arm-hyperevm")]
 fn evm_live(args: EvmLiveArgs) -> ExitCode {
     use cli::evm_live as el;
     let net = match args.network {
@@ -2538,8 +2674,15 @@ fn evm_live(args: EvmLiveArgs) -> ExitCode {
     }
 }
 
+/// Built without `arm-hyperevm`: the verb refuses.
+#[cfg(not(feature = "arm-hyperevm"))]
+fn evm_live(_args: EvmLiveArgs) -> ExitCode {
+    not_in_build("HyperEVM swap arm", "arm-hyperevm")
+}
+
 /// HYPARB H8: the `evm-testnet` verbs. Exit 0 only when the verb did
 /// what it says (the battery: only when DONE(H8) held).
+#[cfg(feature = "arm-hyperevm")]
 fn evm_testnet(args: EvmTestnetArgs) -> ExitCode {
     use cli::evm_testnet as et;
     let path = match args.hyparb.clone() {
@@ -2601,8 +2744,15 @@ fn evm_testnet(args: EvmTestnetArgs) -> ExitCode {
     }
 }
 
+/// Built without `arm-hyperevm`: the verb refuses.
+#[cfg(not(feature = "arm-hyperevm"))]
+fn evm_testnet(_args: EvmTestnetArgs) -> ExitCode {
+    not_in_build("HyperEVM swap arm", "arm-hyperevm")
+}
+
 /// BX13: Stocks is mainnet by nature — the reach flag is the R0 battery's;
 /// beside equity it would be read as nothing: refused, with why.
+#[cfg(any(test, feature = "arm-binance"))]
 fn equity_reach_refused(args: &ExecSmokeArgs) -> Option<&'static str> {
     args.bn_mainnet.then_some(
         "exec-smoke --binance equity: --bn-mainnet is the R0 battery's (um, cm, spot, options); the Stocks battery is MAINNET by nature",
@@ -2611,6 +2761,7 @@ fn equity_reach_refused(args: &ExecSmokeArgs) -> Option<&'static str> {
 
 /// BX7b: the Binance Demo battery (`exec-smoke --binance … --lifecycle`);
 /// BX10: `--binance equity`, the Binance Stocks battery on MAINNET.
+#[cfg(feature = "arm-binance")]
 fn exec_binance_battery(products: &str, args: &ExecSmokeArgs) -> ExitCode {
     if products.trim() == "equity" {
         if let Some(why) = equity_reach_refused(args) {
@@ -2687,7 +2838,14 @@ fn exec_binance_battery(products: &str, args: &ExecSmokeArgs) -> ExitCode {
     ExitCode::from(cli::bn_battery::run(&spec, TlsTransport::default_client_config()))
 }
 
+/// Built without `arm-binance`: the verb refuses.
+#[cfg(not(feature = "arm-binance"))]
+fn exec_binance_battery(_products: &str, _args: &ExecSmokeArgs) -> ExitCode {
+    not_in_build("Binance order arm", "arm-binance")
+}
+
 /// BX11: the Binance account tools (`--binance-setup`, `--binance-flatten`).
+#[cfg(feature = "arm-binance")]
 fn exec_binance_ops(product: &str, args: &ExecSmokeArgs) -> ExitCode {
     let product = match product {
         "um" => exec_binance::inst::PRODUCT_USDM,
@@ -2716,6 +2874,12 @@ fn exec_binance_ops(product: &str, args: &ExecSmokeArgs) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Built without `arm-binance`: the verb refuses.
+#[cfg(not(feature = "arm-binance"))]
+fn exec_binance_ops(_product: &str, _args: &ExecSmokeArgs) -> ExitCode {
+    not_in_build("Binance order arm", "arm-binance")
+}
+
 /// E3 arm: the TESTNET-ONLY signature gate.
 ///
 /// Exit codes are `exec_hyperliquid::EXIT_*` and `scripts/exec-smoke.sh`
@@ -2735,20 +2899,7 @@ fn exec_smoke(args: ExecSmokeArgs) -> ExitCode {
         return exec_binance_ops(product, &args);
     }
     if let Some(which) = args.binance_probe.as_deref() {
-        // A SIGINT/SIGTERM stops the probes and still runs their end (the
-        // probe's orders cancelled, the account read; spot's places none).
-        if let Err(e) = cli::sigint::install_sigint_handler() {
-            error!("exec-smoke --binance-probe: the signal handler: {e}");
-            return ExitCode::from(1);
-        }
-        let tls = TlsTransport::default_client_config();
-        let code = match which {
-            "spot" => cli::bn_probe::run_spot(tls),
-            "options" => cli::bn_probe::run_options(tls),
-            "equity" => cli::bn_probe::run_equity(tls, args.bn_stream_confirm),
-            _ => cli::bn_probe::run(tls),
-        };
-        return ExitCode::from(code);
+        return exec_binance_probe(which, &args);
     }
     if let Some(products) = args.binance.as_deref() {
         return exec_binance_battery(products, &args);
@@ -4053,6 +4204,8 @@ fn print_config(args: ConfigArgs) -> ExitCode {
         }
     };
     info!(?cfg, "resolved non-secret config");
+    // The recorder build reads no key, not even to say it is there.
+    #[cfg(not(feature = "profile-recorder"))]
     match Secrets::load() {
         Ok(_) => info!("secrets loaded (redacted)"),
         Err(e) => info!(error=?e, "secrets not present — that's fine for PrintConfig"),
@@ -4164,6 +4317,7 @@ fn boot_operator_hl_arm(
 /// **HYPARB L5 — slot 0's live arm** from the booted artifact, the
 /// exec interlock and the universe. The engine's `MainnetAuthority` door
 /// opens only on all three switches.
+#[cfg(feature = "arm-hyperevm")]
 fn boot_hyparb_live_arm(
     eb: &cli::exec_boot::ExecBoot,
     hb: Option<&cli::hyparb_boot::HyparbBoot>,
@@ -4207,6 +4361,17 @@ fn boot_hyparb_live_arm(
         budget_floor: floor,
     };
     cli::hyparb_live::boot_hyparb_live(&spec, TlsTransport::default_client_config(), nonces)
+}
+
+/// Built without `arm-hyperevm`: slot 0 cannot go live.
+#[cfg(not(feature = "arm-hyperevm"))]
+fn boot_hyparb_live_arm(
+    _eb: &cli::exec_boot::ExecBoot,
+    _hb: Option<&cli::hyparb_boot::HyparbBoot>,
+    _universe: &core_config::universe::AllocatedUniverse,
+    _nonces: &mut exec_hyperliquid::NonceStreams,
+) -> Result<cli::hyparb_live::LiveBoot, String> {
+    Err(cli::absent::refusal("HyperEVM swap arm", "arm-hyperevm"))
 }
 
 /// **E6 commit 3/4 — the halt machine, wired.** Shared by both
@@ -4353,6 +4518,7 @@ fn bind_ledger_rows<L: clob_dispatcher::OrderDispatch>(
     Ok(())
 }
 
+#[cfg(feature = "arm-polymarket")]
 fn boot_live_dispatcher(
     cfg: &Config,
     tls_config: std::sync::Arc<rustls::ClientConfig>,
@@ -4405,6 +4571,7 @@ fn boot_live_dispatcher(
 /// POST round-trip (~50–100 ms over WAN). The queued path lets
 /// the engine fire-and-forget — submits become a single SPSC
 /// ring push (~ns) instead of a network round-trip.
+#[cfg(feature = "arm-polymarket")]
 fn boot_queued_live(
     cfg: &Config,
     tls_config: std::sync::Arc<rustls::ClientConfig>,
@@ -4429,11 +4596,45 @@ fn boot_queued_live(
     Ok((queued, handle))
 }
 
+/// The recorder build's flag check: `Some(78)` when `run` was given anything
+/// a recorder cannot take. `None` in every other build.
+fn recorder_refusal(args: &RunArgs) -> Option<ExitCode> {
+    if !cli::recorder::BUILD {
+        return None;
+    }
+    let given = [
+        ("--live", args.live),
+        ("--exec", args.exec.is_some()),
+        ("--arm-live", args.arm_live.is_some()),
+        ("--pine", args.pine.is_some()),
+        ("--artifacts-path", args.artifacts_path.is_some()),
+        ("--rules-path", args.rules_path.is_some()),
+        ("--hyparb", args.hyparb.is_some()),
+        ("--evm-testnet", args.evm_testnet),
+        ("--evm-hybrid", args.evm_hybrid),
+        ("--xmm", args.xmm.is_some()),
+        ("--hcv", args.hcv.is_some()),
+        ("--vrp", args.vrp.is_some()),
+        ("--xsd", args.xsd.is_some()),
+        ("--bin15", args.bin15.is_some()),
+        ("--pm15", args.pm15.is_some()),
+        ("--pmj", args.pmj.is_some()),
+    ];
+    let reason = cli::recorder::check_flags(&args.strategy, &given).err()?;
+    error!(reason, "recorder: refused");
+    Some(ExitCode::from(78))
+}
+
 fn run(args: RunArgs) -> ExitCode {
     // S16-1c (ruling S16-R3): `--strategy` parsed ONCE, here, for every
     // reader below. `Err` is a legacy standalone arm (`rule-tree`, `ev`)
     // or the refusal at the arm match, which logs the error.
-    let set_mask = strategy_set::parse_strategy(&args.strategy);
+    // The recorder build enables no member ([`recorder_refusal`] ran first).
+    let set_mask = if cli::recorder::BUILD {
+        Ok(0)
+    } else {
+        strategy_set::parse_strategy(&args.strategy)
+    };
     // PVM impl-08 (F19 both ways): a `--strategy` naming slot 8 (pine)
     // gets here only WITH `--pine` (T19), and `--pine` only with a set mask
     // naming pine — the `Cmd::Run` arm refused every other pairing first
@@ -4446,6 +4647,19 @@ fn run(args: RunArgs) -> ExitCode {
         }
     };
 
+    if cli::recorder::BUILD {
+        if let Err(reason) = cli::recorder::check_env(cli::recorder::env_set) {
+            error!(reason, "recorder: refused");
+            return ExitCode::from(78);
+        }
+        info!("RECORDER build — feeds and capture only: no strategy, no order path, no key");
+    }
+
+    info!(
+        build = if cli::recorder::BUILD { "recorder" } else { "trading" },
+        arms = %cli::absent::linked_names(),
+        "order arms linked beside Hyperliquid's (none at all in the recorder)"
+    );
     info!(
         paper = args.paper,
         polymarket = %cfg.polymarket_clob_host,
@@ -4693,6 +4907,9 @@ fn run(args: RunArgs) -> ExitCode {
              so this flag halted nothing"
         );
     }
+    #[cfg(feature = "profile-recorder")]
+    let exec_boot: Option<cli::exec_boot::ExecBoot> = None;
+    #[cfg(not(feature = "profile-recorder"))]
     let exec_boot = match cli::exec_boot::resolve(args.exec.as_deref(), args.arm_live.as_deref()) {
         Ok(e) => e,
         Err(reason) => {
@@ -6537,7 +6754,14 @@ fn run(args: RunArgs) -> ExitCode {
                 }
             };
             if live_flag {
-                match boot_queued_live(&cfg, tls_config.clone()) {
+                // The Polymarket CLOB signer and its POST: the same venue as
+                // `arm-polymarket`, so the same feature.
+                #[cfg(not(feature = "arm-polymarket"))]
+                let queued: Result<(clob_dispatcher::PaperDispatcher, std::thread::JoinHandle<()>), &'static str> =
+                    Err("this build has no Polymarket order path (cargo feature `arm-polymarket`)");
+                #[cfg(feature = "arm-polymarket")]
+                let queued = boot_queued_live(&cfg, tls_config.clone());
+                match queued {
                     Ok((queued, worker_handle)) => {
                         info!("running ev LIVE — orders queued to dispatcher thread");
                         obs_handles.push(worker_handle);
@@ -7029,7 +7253,11 @@ fn run(args: RunArgs) -> ExitCode {
                 // NO `--exec`: the pre-E1 path, untouched. Same
                 // dispatcher type, same call, same everything.
                 None => {
-                    info!("running strategy-set PAPER — no orders will be submitted");
+                    if cli::recorder::BUILD {
+                        info!("recording — the loop drains the lanes, no member runs");
+                    } else {
+                        info!("running strategy-set PAPER — no orders will be submitted");
+                    }
                     engine_loop_set_full(
                         cons,
                         clob_dispatcher::PaperDispatcher::new()
@@ -7060,6 +7288,9 @@ fn run(args: RunArgs) -> ExitCode {
                 // above), and it is what makes LAW E-1 — a live slot
                 // never falls back to paper — true by construction
                 // rather than by care.
+                #[cfg(feature = "profile-recorder")]
+                Some(_) => EngineLoopResult::Failed("the recorder build has no exec artifact"),
+                #[cfg(not(feature = "profile-recorder"))]
                 Some(eb) => {
                     cli::exec_boot::log_boot_tell(&eb);
                     // **BX3 — the route alias** (plan §3.2 item 4): Binance
@@ -7144,7 +7375,7 @@ fn run(args: RunArgs) -> ExitCode {
                         ) {
                             Ok(b) => {
                                 warn!("{}", b.tell);
-                                obs.hyparb_live_status = Some(b.arm.shared().clone());
+                                obs.hyparb_live_status = Some(b.shared());
                                 handles.push(b.handle);
                                 Some(b.arm)
                             }
@@ -7269,25 +7500,34 @@ fn run(args: RunArgs) -> ExitCode {
                         ) {
                             Ok(b) => {
                                 warn!("{}", b.tell);
-                                handles.push(b.handle);
                                 // PB1 (I-PB1) + PB5: slot 8 as the arm's owner —
                                 // its facts must be the bound rows (6013), and
-                                // its D19 rows are the gateway's snapshot.
-                                if eb.binance_slot() == Some(core_config::pine::PINE_SLOT) {
-                                    if let Some(pb) = pine_boot.as_ref() {
-                                        if let Err(reason) = cli::pine_bn::check_facts_against_arm(
+                                // its D19 rows are the gateway's snapshot. Read
+                                // while `b` is whole; judged once its thread is
+                                // among the handles a refusal joins.
+                                let pine = if eb.binance_slot() == Some(core_config::pine::PINE_SLOT) {
+                                    let facts = match pine_boot.as_ref() {
+                                        Some(pb) => cli::pine_bn::check_facts_against_arm(
                                             &pb.cfg.symbols,
-                                            b.arm.inst(),
-                                        ) {
-                                            error!(reason, "pine: slot 8's facts are not the arm's rows — boot aborted");
-                                            join_reverse(handles);
-                                            return ExitCode::from(1);
-                                        }
+                                            b.inst(),
+                                        ),
+                                        None => Ok(()),
+                                    };
+                                    Some(facts.map(|()| {
+                                        cli::pine_bn::live_rows_from_bn(&b.boot_rows, b.inst())
+                                    }))
+                                } else {
+                                    None
+                                };
+                                handles.push(b.handle);
+                                match pine {
+                                    Some(Ok(rows)) => pine_bn_rows = Some(rows),
+                                    Some(Err(reason)) => {
+                                        error!(reason, "pine: slot 8's facts are not the arm's rows — boot aborted");
+                                        join_reverse(handles);
+                                        return ExitCode::from(1);
                                     }
-                                    pine_bn_rows = Some(cli::pine_bn::live_rows_from_bn(
-                                        &b.boot_rows,
-                                        b.arm.inst(),
-                                    ));
+                                    None => {}
                                 }
                                 Some((b.arm, b.specs))
                             }
@@ -7941,6 +8181,7 @@ mod exec_smoke_args {
     /// or `spot`, nothing else; the battery's spot flags need `--binance`
     /// (alone, each is refused) and default to BTCUSDT and the Demo
     /// adoption cap; the product list's words are the battery's to judge.
+    #[cfg(feature = "arm-binance")]
     #[test]
     fn spots_flags_parse_where_they_belong() {
         assert_eq!(smoke(&["--binance-probe"]).unwrap().binance_probe.as_deref(), Some("futures"));
@@ -7970,6 +8211,7 @@ mod exec_smoke_args {
     /// BX10 (S-3): the Binance Stocks battery's flags parse with
     /// `--binance` only; the D5 keys have no default; the session and
     /// tokenize take their words alone; equity runs alone.
+    #[cfg(feature = "arm-binance")]
     #[test]
     fn the_equity_batterys_flags_parse_where_they_belong() {
         let a = smoke(&[

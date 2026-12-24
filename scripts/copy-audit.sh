@@ -94,6 +94,7 @@ if [ "$#" -eq 0 ]; then
            crates/exec-gateway \
            crates/cli/src/evm_shadow.rs \
            crates/cli/src/hyparb_live.rs \
+           crates/cli/src/hl_info.rs \
            crates/cli/src/har_writer.rs \
            crates/cli/src/persist.rs crates/core-settle \
            crates/pine-broker crates/pine-corpus crates/pine-ir crates/pine-lang crates/pine-screen crates/pine-sema crates/pine-spec crates/pine-std crates/pine-vm crates/strategy-pine

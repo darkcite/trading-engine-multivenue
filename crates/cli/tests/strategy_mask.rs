@@ -8,6 +8,9 @@
 //! with the valid names on stderr and exit 78 — so the output's shape is
 //! a contract with `scripts/engine-wrapper.sh`.
 
+// The recorder build answers for one name only (`cli::recorder`).
+#![cfg(not(feature = "profile-recorder"))]
+
 use std::process::{Command, Output};
 
 fn strategy_mask(value: &str) -> Output {

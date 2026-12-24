@@ -1,0 +1,53 @@
+# multivenue recorder — feeds and PMLR capture only (deploy/recorder/README.md).
+# The unit is deploy/ec2-pmj/systemd/multivenue-pmj.service without what a
+# recorder does not have: no .env, no drain lane, no pinned core, no page.
+[Unit]
+Description=multivenue market-data recorder
+Documentation=file:/opt/multivenue/current/deploy/recorder/README.md
+Wants=network-online.target
+After=network-online.target time-sync.target chrony.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=mv
+Group=mv
+Environment=HOME=/home/mv
+WorkingDirectory=/opt/multivenue/current
+ExecStart=/opt/multivenue/current/deploy/recorder/recorder-wrapper.sh
+Restart=always
+RestartSec=15
+RestartSteps=6
+RestartMaxDelaySec=300
+# 78 is a refusal (wrong build, a key in the environment, a missing file);
+# 2 is a flag the binary does not know. Neither heals by itself.
+RestartPreventExitStatus=2 78
+TimeoutStartSec=300
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=8192
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/mv/multivenue
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+StandardOutput=append:/home/mv/multivenue/logs/systemd/recorder.out.log
+StandardError=append:/home/mv/multivenue/logs/systemd/recorder.err.log
+
+[Install]
+WantedBy=multi-user.target

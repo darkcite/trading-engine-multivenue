@@ -25,6 +25,12 @@
 //! into here.
 
 #![forbid(unsafe_op_in_unsafe_fn)]
+// An absent arm's metric family is empty (`absent/pm_stats.rs`): the loops
+// over its words compare against zero.
+#![cfg_attr(
+    not(all(feature = "arm-polymarket", feature = "arm-jupiter")),
+    allow(clippy::absurd_extreme_comparisons)
+)]
 #![deny(
     missing_docs,
     unused_imports,
@@ -34,33 +40,63 @@
     clippy::undocumented_unsafe_blocks
 )]
 
+/// Build profiles: the order arms this binary was built without, and what
+/// stands in for them (`Cargo.toml` `[features]`).
+pub mod absent;
 pub mod audit_pnl;
 pub mod audit_replay;
 pub mod backtest;
 pub mod bin15_boot;
 pub mod bin15_live;
 /// BX7b: the Binance Demo battery (`exec-smoke --binance … --lifecycle`).
+#[cfg(feature = "arm-binance")]
 pub mod bn_battery;
 /// BX10: the Binance Stocks battery (`exec-smoke --binance equity
 /// --lifecycle`) — MAINNET, the operator's to run (ruling S-3).
+#[cfg(feature = "arm-binance")]
 pub mod bn_equity_battery;
 /// BX7b: the Binance Demo tools' shared client (`exec-smoke --binance…`) —
 /// the crate's own: the binary reaches it only through the two tools.
+#[cfg(feature = "arm-binance")]
 pub(crate) mod bn_demo;
+#[cfg(feature = "arm-binance")]
 pub mod bn_fees;
+/// `bn-fees`' default, for the verb's `--help` in a build without the arm.
+#[cfg(not(feature = "arm-binance"))]
+pub mod bn_fees {
+    /// Fills a class needs before its rate is printed.
+    pub const FEE_N: u64 = 30;
+}
+/// `bn_ops`' default, for the verb's `--help` in a build without the arm.
+#[cfg(not(feature = "arm-binance"))]
+pub mod bn_ops {
+    /// The setup's leverage cap.
+    pub const DEFAULT_LEVERAGE_CAP: u8 = 20;
+}
+#[cfg(feature = "arm-binance")]
 pub mod bn_live;
+#[cfg(not(feature = "arm-binance"))]
+#[path = "absent/bn_live.rs"]
+pub mod bn_live;
+#[cfg(feature = "arm-binance")]
 pub mod bn_ops;
 /// BX7b: the K-probes on Binance Demo (`exec-smoke --binance-probe`).
+#[cfg(feature = "arm-binance")]
 pub mod bn_probe;
 pub mod capture_catalog;
+#[cfg(feature = "arm-hyperevm")]
 pub mod evm_live;
+#[cfg(feature = "arm-hyperevm")]
 pub mod evm_shadow;
+#[cfg(feature = "arm-hyperevm")]
 pub mod evm_testnet;
 pub mod exec_boot;
 /// impl-07 T1b: the one `--fee-bps` parser (backtest, `pine`, lane B'3).
 pub mod fee_flags;
 /// HAR H3.4: `har.toml` + the seeds + the engine's own state → the long-tenor set.
 pub mod har_boot;
+/// One boot-only `/info` post, shared by every Hyperliquid arm's boot.
+pub(crate) mod hl_info;
 /// HAR H3.7: the long-tenor state files, rendered and written off the engine thread.
 pub mod har_writer;
 /// BIN15 H90 L4: the late window's live dust test (`hl-outcome-probe`) —
@@ -73,27 +109,61 @@ pub mod hl_perp_probe;
 pub mod pmj_boot;
 // TERM M5c: the door and the member rings (O-T17, paper O-T18).
 pub mod term_boot;
+#[cfg(feature = "arm-jupiter")]
 pub mod pmj_dust;
 /// PMJ J16: slot 11's gate-line grammar (`PMJ-DUST-GATE: ruled YYYY-MM-DD`),
 /// shared with `build.rs` through `include!` — one parser, unit-tested here.
 pub mod gate_line;
 /// PMJ J16: slot 11's operator checks (`pmj-exec --self-test | --key-check`).
+#[cfg(feature = "arm-jupiter")]
 pub mod pmj_exec;
 /// PMJ J16: slot 11's live boot — the Jupiter arm, jup-gw, the wallet.
+#[cfg(feature = "arm-jupiter")]
+pub mod pmj_live;
+#[cfg(not(feature = "arm-jupiter"))]
+#[path = "absent/pmj_live.rs"]
 pub mod pmj_live;
 pub mod pm15_boot;
+#[cfg(feature = "arm-polymarket")]
 pub mod pm15_live;
+#[cfg(not(feature = "arm-polymarket"))]
+#[path = "absent/pm15_live.rs"]
+pub mod pm15_live;
+#[cfg(feature = "arm-polymarket")]
 pub mod pm15_polybolt;
 pub mod pm15_probe;
 /// HYPARB H5: `hyparb.toml` → the slot-0 member's params.
 pub mod hyparb_boot;
+#[cfg(feature = "arm-hyperevm")]
 pub mod hyparb_live;
+#[cfg(not(feature = "arm-hyperevm"))]
+#[path = "absent/evm.rs"]
+mod absent_evm;
+#[cfg(not(feature = "arm-hyperevm"))]
+pub use absent_evm::{evm_live, evm_testnet, hyparb_live};
+#[cfg(feature = "arm-hyperevm")]
 pub mod hyparb_rehearsal;
 pub mod options_manifest;
 /// XMM XH4i-8: the outcome battery — slot 3's gateway arm on testnet HIP-4
 /// (`exec-smoke --hl-outcome --lifecycle --outcome <id>`).
 pub mod outcome_battery;
 pub mod paper;
+/// Slot 9's arm metric words (empty without `arm-polymarket`).
+#[cfg(feature = "arm-polymarket")]
+pub use exec_polymarket::stats as pm15x_stats;
+#[cfg(not(feature = "arm-polymarket"))]
+/// Slot 9's arm metric words (empty without `arm-polymarket`).
+pub mod pm15x_stats {
+    pub use crate::absent::pm_stats::{Stats as PmExecStats, ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
+}
+/// Slot 11's arm metric words (empty without `arm-jupiter`).
+#[cfg(feature = "arm-jupiter")]
+pub use exec_jupiter::stats as pmjx_stats;
+#[cfg(not(feature = "arm-jupiter"))]
+/// Slot 11's arm metric words (empty without `arm-jupiter`).
+pub mod pmjx_stats {
+    pub use crate::absent::pm_stats::{Stats as JupExecStats, ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
+}
 /// HC11b: a member's persisted state, rendered and written off the engine
 /// thread (the long-tenor series' and slot 7's book).
 pub mod persist;
@@ -117,6 +187,8 @@ pub mod pine_delivery;
 /// PVM impl-08 T21: `pine-verify`, the 8g-A determinism gate (`VerifyCtx`, eligibility, pooling).
 pub mod pine_verify;
 pub mod pinning;
+/// The recorder build: feeds and capture, no order path.
+pub mod recorder;
 pub mod regime_boot;
 pub mod sigint;
 pub mod state_file;

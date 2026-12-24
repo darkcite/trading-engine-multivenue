@@ -1,0 +1,12 @@
+# 00:07 UTC: off the 15-minute grid, so no quarter-hour expiry is cut.
+[Unit]
+Description=multivenue recorder — daily roll (00:07 UTC)
+
+[Timer]
+OnCalendar=*-*-* 00:07:00 UTC
+AccuracySec=1s
+Persistent=false
+Unit=multivenue-recorder-roll.service
+
+[Install]
+WantedBy=timers.target

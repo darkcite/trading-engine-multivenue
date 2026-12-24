@@ -45,8 +45,9 @@ use rustls::ClientConfig;
 
 use crate::evm_live::{LiveNet, Probe, Target};
 use crate::evm_shadow::Hex;
+use crate::hl_info::info_once;
 use crate::hyparb_live::{
-    boot_hyparb_live, boot_hyparb_live_gateway, info_once, CoinSpec, HedgeArm, HyparbLive,
+    boot_hyparb_live, boot_hyparb_live_gateway, CoinSpec, HedgeArm, HyparbLive,
     LiveBoot, LiveSpec, PoolSpec, PRICE_USD, SLOT,
 };
 

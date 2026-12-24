@@ -6,6 +6,9 @@
 //! `InstTable` bound from the same rows. Only these tests build a `Live` slot 8 (the arming
 //! change is the operator's; the cli never sets the permit).
 
+// Needs an order arm a build profile can leave out.
+#![cfg(feature = "arm-binance")]
+
 use std::path::PathBuf;
 
 use cli::pine_bn::{check_facts_against_arm, facts_from_bn_row, live_facts, live_rows_from_bn};

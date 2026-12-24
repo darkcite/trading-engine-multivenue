@@ -47,6 +47,13 @@ fmt:
 lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 
+# The build profiles (crates/cli/Cargo.toml [features]): the default gates
+# never compile them.
+.PHONY: lint-profiles
+lint-profiles:
+	cargo clippy -p cli --all-targets --no-default-features --features profile-bin15 -- -D warnings
+	cargo clippy -p cli --all-targets --no-default-features --features profile-recorder -- -D warnings
+
 check:
 	cargo check --workspace --all-targets
 

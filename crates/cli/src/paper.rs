@@ -784,7 +784,7 @@ pub struct IngressStatusSet {
     pub pm15c: Arc<ingress_polymarket::pm15_loop::Pm15Counters>,
     /// PM15-8c: slot 9's arm and pm-gw (with its redeemer) — zero unless
     /// slot 9 boots live.
-    pub pm15x: Arc<exec_polymarket::stats::PmExecStats>,
+    pub pm15x: Arc<crate::pm15x_stats::PmExecStats>,
     /// PMJ J1b: the 5-minute families' ingress thread (its market socket).
     /// Down unless `[polymarket] rolling` names a `:5m` family.
     pub pm5: Arc<IngressStatus>,
@@ -792,7 +792,7 @@ pub struct IngressStatusSet {
     pub pm5c: Arc<ingress_polymarket::pm15_loop::Pm15Counters>,
     /// PMJ J16: slot 11's arm and jup-gw — zero unless slot 11 boots live
     /// (and only then mirrored: [`register_pmjx_metrics`]).
-    pub pmjx: Arc<exec_jupiter::stats::JupExecStats>,
+    pub pmjx: Arc<crate::pmjx_stats::JupExecStats>,
 }
 
 impl IngressStatusSet {
@@ -815,10 +815,10 @@ impl IngressStatusSet {
             binance_options: Arc::new(IngressStatus::new()),
             pm15: Arc::new(IngressStatus::new()),
             pm15c: Arc::new(ingress_polymarket::pm15_loop::Pm15Counters::new()),
-            pm15x: Arc::new(exec_polymarket::stats::PmExecStats::new()),
+            pm15x: Arc::new(crate::pm15x_stats::PmExecStats::new()),
             pm5: Arc::new(IngressStatus::new()),
             pm5c: Arc::new(ingress_polymarket::pm15_loop::Pm15Counters::new()),
-            pmjx: Arc::new(exec_jupiter::stats::JupExecStats::new()),
+            pmjx: Arc::new(crate::pmjx_stats::JupExecStats::new()),
         }
     }
 }
@@ -4034,13 +4034,16 @@ pub fn engine_loop_set_full<D: OrderDispatch>(
         configured |= strategy_set::BIT_HCV;
     }
     let mask = requested_mask & configured;
-    if mask == 0 {
+    // The recorder build runs the loop with no member: it drains the lanes
+    // the capture threads share and serves `/state`.
+    if mask == 0 && !crate::recorder::BUILD {
         return EngineLoopResult::Failed("engine_loop_set: no requested member is configured");
     }
     // RG6: the masks the `/state` `boot` section reports.
     let mut obs = obs;
     obs.boot.requested_mask = requested_mask;
-    obs.boot.configured_mask = configured;
+    // Nothing is configured to run where nothing can be requested.
+    obs.boot.configured_mask = if crate::recorder::BUILD { 0 } else { configured };
     if let Some(boot) = xmm {
         // XMM XH3: the artifact's identity on `/state` (`boot.xmm_hash`)
         // and the names of its perp rows, in row order (boot-only).
@@ -10305,11 +10308,11 @@ pub struct Pm15xMetricIds {
 
 /// Size of the slot-9 arm family.
 pub const PM15X_METRICS: usize =
-    exec_polymarket::stats::ARM_WORDS + exec_polymarket::stats::GW_WORDS;
+    crate::pm15x_stats::ARM_WORDS + crate::pm15x_stats::GW_WORDS;
 
 /// Register the slot-9 arm family (boot-only; the names are rendered once).
 fn register_pm15x_metrics(reg: &mut MetricsRegistry) -> Result<Pm15xMetricIds, &'static str> {
-    use exec_polymarket::stats::{ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
+    use crate::pm15x_stats::{ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
     let mut gauges = [GaugeId::default(); PM15X_METRICS];
     let mut i = 0usize;
     while i < PM15X_METRICS {
@@ -10335,8 +10338,8 @@ fn register_pm15x_metrics(reg: &mut MetricsRegistry) -> Result<Pm15xMetricIds, &
 /// The slot-9 arm family's current values, in [`register_pm15x_metrics`]
 /// order.
 #[must_use]
-pub fn pm15x_metric_values(s: &exec_polymarket::stats::PmExecStats) -> [i64; PM15X_METRICS] {
-    let arm = exec_polymarket::stats::ARM_WORDS;
+pub fn pm15x_metric_values(s: &crate::pm15x_stats::PmExecStats) -> [i64; PM15X_METRICS] {
+    let arm = crate::pm15x_stats::ARM_WORDS;
     let mut v = [0i64; PM15X_METRICS];
     let mut i = 0usize;
     while i < PM15X_METRICS {
@@ -10357,11 +10360,11 @@ pub struct PmjxMetricIds {
 }
 
 /// Size of the slot-11 arm family.
-pub const PMJX_METRICS: usize = exec_jupiter::stats::ARM_WORDS + exec_jupiter::stats::GW_WORDS;
+pub const PMJX_METRICS: usize = crate::pmjx_stats::ARM_WORDS + crate::pmjx_stats::GW_WORDS;
 
 /// Register the slot-11 arm family (boot-only; the names are rendered once).
 fn register_pmjx_metrics(reg: &mut MetricsRegistry) -> Result<PmjxMetricIds, &'static str> {
-    use exec_jupiter::stats::{ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
+    use crate::pmjx_stats::{ARM_LEVELS, ARM_NAMES, ARM_WORDS, GW_LEVELS, GW_NAMES, GW_WORDS};
     let mut gauges = [GaugeId::default(); PMJX_METRICS];
     let mut i = 0usize;
     while i < PMJX_METRICS {
@@ -10387,8 +10390,8 @@ fn register_pmjx_metrics(reg: &mut MetricsRegistry) -> Result<PmjxMetricIds, &'s
 /// The slot-11 arm family's current values, in [`register_pmjx_metrics`]
 /// order.
 #[must_use]
-pub fn pmjx_metric_values(s: &exec_jupiter::stats::JupExecStats) -> [i64; PMJX_METRICS] {
-    let arm = exec_jupiter::stats::ARM_WORDS;
+pub fn pmjx_metric_values(s: &crate::pmjx_stats::JupExecStats) -> [i64; PMJX_METRICS] {
+    let arm = crate::pmjx_stats::ARM_WORDS;
     let mut v = [0i64; PMJX_METRICS];
     let mut i = 0usize;
     while i < PMJX_METRICS {
@@ -14263,6 +14266,7 @@ mod tests {
     /// `engine_pmj_gw_*`: 21 + 36 gauges, a tally `…_total`, a level bare)
     /// registers only when the artifact marks slot 11 live: a boot with no
     /// `--exec`, or with slot 11 paper, names none of it.
+    #[cfg(feature = "full")]
     #[test]
     fn the_pmj_arm_family_registers_only_with_slot_11_live() {
         let names = |obs: &Observability| {
@@ -14297,7 +14301,7 @@ mod tests {
         }
         assert!(!text.contains("engine_pmj_arm_halted_total") && !text.contains("engine_pmj_gw_submitted"));
         assert!(obs.counter_ids.as_ref().unwrap().pmjx.is_some());
-        let s = exec_jupiter::stats::JupExecStats::new();
+        let s = crate::pmjx_stats::JupExecStats::new();
         assert_eq!(pmjx_metric_values(&s), [0i64; PMJX_METRICS], "a stats block never written reads 0");
     }
 
@@ -14643,6 +14647,7 @@ mod tests {
 
     /// HYPARB H8: the shadow family's size is pinned too, and its mirror
     /// publishes deltas and levels — and nothing at all with no shadow.
+    #[cfg(feature = "arm-hyperevm")]
     #[test]
     fn the_hyparb_evm_family_is_18_counters_and_5_gauges_and_mirrors_deltas() {
         let mut reg = core_metrics::MetricsRegistry::new();
@@ -14968,6 +14973,88 @@ mod tests {
             "a boot that spawned nothing has nothing to stop"
         );
         crate::SHUTDOWN.store(false, Ordering::Release);
+    }
+
+    /// The recorder build runs the loop with NO member: it drains the lanes
+    /// the ingress threads fill, orders nothing, and leaves on shutdown. The
+    /// full build still refuses an empty set.
+    #[test]
+    fn an_empty_set_runs_in_the_recorder_build_alone() {
+        const N: u64 = 1_000;
+        let rings = Rings::new();
+        let (mut tx, rx) = rings.tick[1].clone().split();
+        let mut cons = {
+            let tick_lanes = core::array::from_fn(|i| {
+                if i == 1 {
+                    Ring::new().split().1
+                } else {
+                    rings.tick[i].clone().split().1
+                }
+            });
+            Consumers {
+                tick_lanes,
+                event_lanes: core::array::from_fn(|i| rings.event[i].clone().split().1),
+                depth_lanes: core::array::from_fn(|i| rings.depth[i].clone().split().1),
+                opt_lanes: core::array::from_fn(|i| rings.opt[i].clone().split().1),
+                rpc_signal: rings.rpc_signal.clone().split().1,
+                hyperevm_signal: rings.hyperevm_signal.clone().split().1,
+                trades: rings.trade.clone().split().1,
+                fill_lanes: core::array::from_fn(|i| rings.fill[i].clone().split().1),
+                ai_cmds: rings.ai.clone().split().1,
+                ai_status: Arc::new(AiIngressStatus::new()),
+                ruleset_tables: rings.ruleset_tables.clone().split().1,
+            }
+        };
+        cons.tick_lanes[1] = rx;
+        let mut i = 0u64;
+        while i < N {
+            let t = Tick::new(
+                now_ns() + i,
+                VenueId::Binance,
+                101,
+                i as u32,
+                core_types::Price::from_raw(100_000_000),
+                core_types::Qty::from_raw(1_000_000),
+                core_types::Price::from_raw(100_010_000),
+                core_types::Qty::from_raw(1_000_000),
+            );
+            assert!(tx.try_push_ref(&t));
+            i += 1;
+        }
+        crate::SHUTDOWN.store(false, Ordering::Release);
+        let stop = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            crate::SHUTDOWN.store(true, Ordering::Release);
+        });
+        let out = engine_loop_set_full(
+            cons,
+            clob_dispatcher::PaperDispatcher::new(),
+            Observability::default(),
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        stop.join().expect("the stopper");
+        crate::SHUTDOWN.store(false, Ordering::Release);
+        match out {
+            EngineLoopResult::Done(st) => {
+                assert!(crate::recorder::BUILD, "the full build ran an empty set");
+                assert_eq!(st.ticks_dispatched, N);
+                assert_eq!((st.orders_emitted, st.dispatcher_accepted), (0, 0));
+            }
+            EngineLoopResult::Failed(why) => {
+                assert!(!crate::recorder::BUILD, "{why}");
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,21 @@
+# universe.toml for a recorder: a small start on Binance and Hyperliquid.
+# Grammar and every other section: universe.toml.example. Append, never
+# reorder: the symbol ids are file-order ordinals.
+[polymarket]
+# The config loader wants one static market; replace it with one you follow.
+markets = ["57748138085022719760345772310040703848567377822400132842014290209986511882046"]
+rolling = []
+
+[binance]
+spot = ["btcusdt", "ethusdt", "solusdt"]
+usdm = ["btcusdt", "ethusdt", "solusdt"]
+
+[okx]
+instruments = []
+
+[deribit]
+instruments = []
+
+[hyperliquid]
+coins = ["BTC", "ETH", "SOL", "HYPE"]
+rolling = []   # the outcome families: copy the section from the engine's own file

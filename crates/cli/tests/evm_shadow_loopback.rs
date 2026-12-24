@@ -20,6 +20,9 @@
 //!
 //! Offline-path doctrine: this test allocates freely.
 
+// Needs an order arm a build profile can leave out.
+#![cfg(feature = "arm-hyperevm")]
+
 use std::time::{Duration, Instant};
 
 use cli::evm_testnet::{boot_shadow, ctr, wallet_keys_from_seed, ShadowBootErr, ShadowTap};

@@ -28,6 +28,9 @@
 //! Offline-path doctrine: this test allocates freely (the submit path's allocation proof is the
 //! bench arm `pine_binance_submit_path_is_zero_alloc`).
 
+// Needs an order arm a build profile can leave out.
+#![cfg(feature = "arm-binance")]
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

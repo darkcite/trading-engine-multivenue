@@ -18,6 +18,27 @@ path = "src/lib.rs"
 name = "multivenue-engine"
 path = "src/bin/multivenue-engine.rs"
 
+# Build profiles. The default build is the full engine, unchanged. A profile
+# is `--no-default-features` plus the order arms it needs: an arm left out is
+# not linked at all, and `src/absent/` answers its boot with a refusal.
+# Hyperliquid's arm is in every build that trades.
+#   the full engine:   cargo build --release -p cli
+#   market recorder:   cargo build --release -p cli --no-default-features --features profile-recorder
+#   BIN15 standalone:  cargo build --release -p cli --no-default-features --features profile-bin15
+[features]
+default          = ["full"]
+full             = ["arm-binance", "arm-polymarket", "arm-jupiter", "arm-hypercall", "arm-hyperevm"]
+arm-binance      = ["dep:exec-binance"]
+arm-polymarket   = ["dep:exec-polymarket"]
+arm-jupiter      = ["dep:exec-jupiter", "dep:signer-ed25519"]
+arm-hypercall    = ["dep:exec-hypercall"]
+arm-hyperevm     = ["dep:exec-hyperevm"]
+# Slot 3 on Hyperliquid alone: no other venue's order path.
+profile-bin15    = []
+# The feeds and the capture alone (`src/recorder.rs`): no member runs, no key
+# is read, the live-order branch and the signing verbs are not compiled.
+profile-recorder = []
+
 [dependencies]
 ingress-term = { workspace = true }
 strategy-term = { workspace = true }
@@ -72,22 +93,22 @@ exec-router          = { workspace = true }
 exec-hyperliquid     = { workspace = true }
 # HC9 (O-HC19): the Hypercall order arm, driven by the `hypercall-live`
 # operator verbs (the engine does not arm it before slot 7's ruling).
-exec-hypercall       = { workspace = true }
+exec-hypercall       = { workspace = true, optional = true }
 # PM15-6c: slot 9's Polymarket arm (PmArm, pm-gw, pm-user) and the
 # engine ⇄ pm-gw duplex.
-exec-polymarket      = { workspace = true }
+exec-polymarket      = { workspace = true, optional = true }
 exec-gateway         = { workspace = true }
 # PMJ J16: slot 11's Jupiter arm (JupArm, jup-gw, the guard) and the
 # wallet's Ed25519 signer (`from_solana_keypair`, the mlock'd page) — both
 # workspace crates, already in the graph through bench and exec-binance.
-exec-jupiter         = { workspace = true }
-signer-ed25519       = { workspace = true }
+exec-jupiter         = { workspace = true, optional = true }
+signer-ed25519       = { workspace = true, optional = true }
 # HYPARB H8: the HyperEVM write path, TESTNET ONLY (O-H5) — the shadow of
 # each paper AMM decision (O-H12) and the `evm-testnet` operator verbs.
-exec-hyperevm        = { workspace = true }
+exec-hyperevm        = { workspace = true, optional = true }
 # BX6: the engine's live Binance arm (`BnArm` + its gateway thread;
 # LIVE_ARM_VENUES), USDⓈ-M × classic.
-exec-binance         = { workspace = true }
+exec-binance         = { workspace = true, optional = true }
 signer-eip712        = { workspace = true }
 zeroize              = { workspace = true }
 book-builder         = { workspace = true }

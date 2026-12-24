@@ -34,6 +34,9 @@
 //! on the arm's retirement, a refused modify's hold goes with its
 //! replacement's), XH2-C and the venue's day spend (S7-L1).
 
+// Needs an order arm a build profile can leave out.
+#![cfg(feature = "full")]
+
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

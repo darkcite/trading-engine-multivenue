@@ -46,8 +46,11 @@ use std::time::{Duration, SystemTime};
 use core_config::hcv::HcvFile;
 use core_ring::MailboxTx;
 use core_types::SymbolId;
+#[cfg(feature = "arm-hypercall")]
 use exec_hypercall::json;
-use strategy_hcv::{BucketOrder, HcvEvents, HcvOpt, HcvParams, HcvStateSnap, HcvUnd, HCV_MAX_EVENTS};
+use strategy_hcv::{BucketOrder, HcvEvents, HcvOpt, HcvParams, HcvStateSnap, HcvUnd};
+#[cfg(feature = "arm-hypercall")]
+use strategy_hcv::HCV_MAX_EVENTS;
 use tracing::{info, warn};
 
 use crate::persist::StateWriter;
@@ -338,6 +341,7 @@ pub fn render_boot_tell(boot: &HcvBoot) -> String {
 /// # Errors
 ///
 /// What is wrong with the file; `out` is untouched.
+#[cfg(feature = "arm-hypercall")]
 pub fn parse_feed(
     buf: &[u8],
     names: &[&str],
@@ -409,6 +413,24 @@ pub fn parse_feed(
     }
     *out = cal;
     Ok(rows.len())
+}
+
+/// Refuses: slot 7's calendar is read by the scanner in Hypercall's arm
+/// crate, which this build does not link (fail closed — no calendar, no
+/// event law).
+///
+/// # Errors
+///
+/// Always; `out` is untouched.
+#[cfg(not(feature = "arm-hypercall"))]
+pub fn parse_feed(
+    _buf: &[u8],
+    _names: &[&str],
+    _known: &[String],
+    _now_ms: u64,
+    _out: &mut HcvEvents,
+) -> Result<usize, String> {
+    Err(crate::absent::refusal("Hypercall order arm", "arm-hypercall"))
 }
 
 /// The running calendar reader (module doc). Dropping it stops and joins
@@ -550,18 +572,22 @@ fn run(
     }
 }
 
+// A test module's helpers for an absent arm have no caller in a profile.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 #[cfg(test)]
 mod tests {
     use super::*;
     use core_types::{make_symbol_id, VenueId};
 
     const EXAMPLE: &str = include_str!("../../../hcv.toml.example");
+    #[cfg(feature = "arm-hypercall")]
     const T_MS: u64 = 1_790_424_000_000;
 
     fn known() -> Vec<String> {
         ["SP500", "MU", "BTC", "BABA"].iter().map(|s| (*s).to_owned()).collect()
     }
 
+    #[cfg(feature = "arm-hypercall")]
     fn feed(events: &str) -> String {
         format!(
             "{{\"events\":[{events}],\"from_ts\":{},\"generated_ts\":{},\"until_ts\":{},\"v\":1}}\n",
@@ -577,6 +603,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "arm-hypercall")]
     #[test]
     fn the_feed_parses_to_the_members_bits_in_time_order() {
         let t = T_MS / 1_000;
@@ -599,6 +626,7 @@ mod tests {
         assert_eq!(cal.any_in(1, T_MS, T_MS + 2 * 86_400_000), Some(false));
     }
 
+    #[cfg(feature = "arm-hypercall")]
     #[test]
     fn a_full_table_vouches_only_up_to_what_it_could_not_hold() {
         let t = T_MS / 1_000;
@@ -618,6 +646,7 @@ mod tests {
         assert_eq!(cal.any_in(0, T_MS, T_MS + 66 * 3_600_000), None);
     }
 
+    #[cfg(feature = "arm-hypercall")]
     #[test]
     fn a_bad_feed_refuses_and_leaves_the_table() {
         let mut cal = HcvEvents::new();
@@ -640,6 +669,7 @@ mod tests {
         assert_eq!(cal.generated_ms, 7);
     }
 
+    #[cfg(feature = "full")]
     #[test]
     fn the_reader_hands_each_new_calendar_over_the_mailbox() {
         let dir = std::env::temp_dir().join(format!("hcv-events-{}", std::process::id()));

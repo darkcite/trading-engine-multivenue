@@ -899,7 +899,7 @@ pub fn boot_xmm_arm(
         // The venue binds the API wallet to its master: one `userRole` read,
         // its request rendered in the client's body window.
         let hl = &plan.hl;
-        let role = crate::hyparb_live::info_rendered(
+        let role = crate::hl_info::info_rendered(
             &hl.host,
             Arc::clone(&tls),
             |b| {
@@ -946,7 +946,7 @@ pub fn boot_xmm_arm(
     cfg.own_account = own;
     cfg.anchor_1e6 = restored.map_or(0, |a| a.usdc_1e6);
     let mut bound = PerpBinding::new(n);
-    crate::hyparb_live::info_with(&hl.host, META_REQ, Arc::clone(&tls), |b| {
+    crate::hl_info::info_with(&hl.host, META_REQ, Arc::clone(&tls), |b| {
         bind_perps(b, &asks, &mut cfg, &mut bound)
     })??;
     let _ = write!(

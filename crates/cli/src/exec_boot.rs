@@ -1105,6 +1105,14 @@ pub(crate) fn resolve_gated(
         // budget governor reads `request_budget_floor` from here.
         slots.push(s);
     }
+    // Build profiles: a live slot on a venue whose arm this binary was built
+    // without is refused here, by name, before any arm's own rules.
+    for s in &slots {
+        if slot_in(artifact_mask, s.slot) {
+            crate::absent::refuse_live(s.slot, &s.venues)?;
+        }
+    }
+    #[cfg(feature = "arm-binance")]
     check_binance(&slots, artifact_mask, file.binance.as_ref())?;
     check_pnl_judged(&slots, artifact_mask)?;
     check_bin15_gateway(&slots, artifact_mask)?;
@@ -1179,6 +1187,7 @@ fn check_bin15_gateway(
 /// classic; BX9: options classic). A session bound on a classic arm needs
 /// it to trade USDⓈ-M and/or options alone (their USD equities, summed:
 /// BX9, Q-4).
+#[cfg(feature = "arm-binance")]
 fn check_binance(
     slots: &[core_config::exec::ExecSlot],
     live_mask: SlotMask,
@@ -1999,6 +2008,8 @@ pub(crate) fn template_slot6_recipe() -> String {
     out
 }
 
+// A test module's helpers for an absent arm have no caller in a profile.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2018,6 +2029,7 @@ mod tests {
     /// E6 added two and the template was missed — the only sign was a
     /// boot refusal naming a key the operator had never heard of.
     /// This test is the thing that would have said so.
+    #[cfg(feature = "full")]
     #[test]
     fn the_shipped_template_arms_a_live_slot_without_further_edits() {
         let src = std::fs::read_to_string(
@@ -2102,6 +2114,7 @@ mod tests {
     /// — and refuses the two the comments forbid (PM, and an HMAC key, off
     /// the REST route). BX8: spot classic boots, alone and beside USD-M;
     /// spot beside PM Pro refuses (it waits on a ruling).
+    #[cfg(feature = "full")]
     #[test]
     fn the_templates_binance_recipe_boots_every_built_product_and_mode() {
         let src = std::fs::read_to_string(
@@ -2293,6 +2306,7 @@ mod tests {
     /// mode) — no perp pair; the operator's blocking arm neither boots for it
     /// nor counts its floor — and never beside slot 6's gateway (A-S7-85) nor
     /// beside a live slot of the blocking arm (one master, one arm).
+    #[cfg(feature = "full")]
     #[test]
     fn slot_three_runs_on_a_gateway_arm_of_its_own_alone() {
         let d = tmp();
@@ -2387,6 +2401,7 @@ mod tests {
     /// refuses testnet market data, naming the arm. Alone, either network.
     /// XH5b-2: its session bound resolves here — slot 6's boot judges it by
     /// its account (`xmm_live::check_account_rules`).
+    #[cfg(feature = "full")]
     #[test]
     fn the_gateway_slot_beside_mainnet_arms_needs_mainnet_market_data() {
         let d = tmp();
@@ -2667,6 +2682,7 @@ mod tests {
     /// arm's one owner; without the section, with a product or a mode the
     /// gateway does not speak, or with a second live Binance slot, the
     /// boot refuses and names why. Paper never needs an arm.
+    #[cfg(feature = "full")]
     #[test]
     fn a_live_binance_slot_resolves_with_its_section_and_nothing_else_does() {
         let d = tmp();
@@ -2790,6 +2806,7 @@ mod tests {
     /// USDⓈ-M alone judges its own; PM and PM Pro the unified account's.
     /// Break-and-watch: without N1's check the bounded USDⓈ-M + COIN-M
     /// classic slot boots.
+    #[cfg(feature = "full")]
     #[test]
     fn a_session_bound_needs_a_usd_equity() {
         let d = tmp();
@@ -2868,6 +2885,7 @@ mod tests {
     }
 
     /// **BX6** — the Binance arm's knobs reach the boot tell, on its owner.
+    #[cfg(feature = "full")]
     #[test]
     fn the_boot_tell_names_the_binance_arms_knobs() {
         let d = tmp();
@@ -3158,6 +3176,7 @@ mod tests {
 
     /// HYPARB L5 (O-HL1): slot 0 arms on exactly its two venues —
     /// never one of them — and HyperEVM on no other slot.
+    #[cfg(feature = "full")]
     #[test]
     fn slot_0_is_live_on_both_of_its_venues_or_not_at_all() {
         let d = tmp();
@@ -3212,6 +3231,7 @@ mod tests {
     /// arm; beside a live slot 3 both arms boot; a second venue on slot 9,
     /// another venue in its place, or polymarket on any other slot each
     /// refuse the boot by name.
+    #[cfg(feature = "full")]
     #[test]
     fn slot_9_is_live_on_polymarket_alone_and_polymarket_is_slot_9_s_alone() {
         let d = tmp();
@@ -3266,6 +3286,7 @@ mod tests {
     /// **PM15-6e** — the section `scripts/pm15-flip.sh live` writes
     /// resolves through the interlock at the frame R-PM-8 names: $250 an
     /// order and a market, the −$500 bound, the day cap out of reach.
+    #[cfg(feature = "full")]
     #[test]
     fn the_pm15_flip_writes_a_slot_9_section_the_interlock_resolves() {
         const FLIP: &str = include_str!("../../../scripts/pm15-flip.sh");
@@ -3422,6 +3443,7 @@ mod tests {
     /// through the interlock at the DUST frame with the gate line built in,
     /// refuses without it, and the live boot's `live_assets` check takes
     /// BTC alone.
+    #[cfg(feature = "full")]
     #[test]
     fn the_pmj_flip_writes_a_dust_slot_11_section_the_gated_interlock_resolves() {
         const FLIP: &str = include_str!("../../../scripts/pmj-flip.sh");
@@ -3881,6 +3903,7 @@ mod tests {
     /// Binance owner read a live 11 or 15 as that slot alone — never slot 3
     /// (BIN15's) or 7, their `u8` aliases — and a live 3 as before. Every
     /// row is live in the route; the mask alone decides.
+    #[cfg(feature = "arm-binance")]
     #[test]
     fn the_venue_arm_predicates_read_slots_11_and_15_as_themselves() {
         let hl = core_types::VenueId::Hyperliquid as u8;
