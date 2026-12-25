@@ -1,0 +1,15 @@
+[package]
+name         = "strategy-trend"
+version      = "0.1.0"
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+publish.workspace      = true
+authors.workspace      = true
+description  = "Multi-week trend on perps: one decision a day per coin, volatility-sized, IoC taker intents (slot 10, paper only)"
+
+[dependencies]
+core-fill     = { workspace = true }
+core-time     = { workspace = true }
+core-types    = { workspace = true }
+strategy-core = { workspace = true }

@@ -57,6 +57,10 @@ pub mod universe;
 pub mod vrp;
 /// XMM XH1: the slot-6 member's parameter artifact (`xmm.toml`).
 pub mod xmm;
+/// BOOK: the two limits over every strategy together (`book.toml`).
+pub mod book;
+/// TREND: how the slot-10 paper account runs (`trend.toml`).
+pub mod trend;
 pub mod xsd;
 
 // ---------------------------------------------------------------

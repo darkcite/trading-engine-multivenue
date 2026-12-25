@@ -644,15 +644,34 @@ fn slot_masks_encode_whole_and_the_slot_rows_carry_sixteen() {
     let h = body.find("\"halted\":[\"").expect("exec.halted");
     let end = h + body[h..].find(']').unwrap();
     assert_eq!(body[h..end].matches(',').count() + 1, SNAPSHOT_SLOTS);
-    // Slot 10 is reserved; every other slot has a member (8 pine since PVM
-    // impl-08 T4, 9 pm15 since PM15-5, 11 pmj, 12–15 TERM since O-T17).
+    // Every slot has a member (8 pine since PVM impl-08 T4, 9 pm15 since
+    // PM15-5, 10 trend since 2026-12-25, 11 pmj, 12–15 TERM since O-T17).
     assert_eq!(SLOT_NAMES[8], "pine");
     assert_eq!(SLOT_NAMES[9], "pm15");
+    assert_eq!(SLOT_NAMES[10], "trend");
     assert_eq!(SLOT_NAMES[11], "pmj");
     assert_eq!(SLOT_NAMES[12..], ["term-hl", "term-bn", "term-pm", "term-hc"]);
-    for (i, n) in SLOT_NAMES.iter().enumerate() {
-        let member = i != 10;
-        assert_eq!(*n != engine_snapshot::RESERVED_SLOT_NAME, member, "slot {i}");
+    assert!(SLOT_NAMES.iter().all(|n| *n != engine_snapshot::RESERVED_SLOT_NAME));
+}
+
+/// TREND: the account's levels are signed, the tallies are not, and the names
+/// are the metrics'.
+#[test]
+fn trend_block_carries_the_account() {
+    let mut s = Box::new(EngineSnapshot::empty());
+    s.trend.equity_1e6 = 10_123_456_789;
+    s.trend.cash_1e6 = -5;
+    s.trend.positions = 7;
+    s.trend.funding_usd_1e6 = -12;
+    s.trend.fills = 42;
+    let mut buf = vec![0u8; engine_snapshot::STATE_JSON_MAX];
+    let n = engine_snapshot::encode_state_json(&s, &mut buf).unwrap();
+    let body = std::str::from_utf8(&buf[..n]).unwrap();
+    let i = body.find(",\"trend\":{").expect("the block");
+    let block = &body[i + 9..i + body[i..].find('}').unwrap() + 1];
+    assert!(block.starts_with("{\"equity_1e6\":10123456789,\"cash_1e6\":-5,\"peak_1e6\":0,"), "{block}");
+    for w in ["\"funding_usd_1e6\":-12", "\"positions\":7", "\"fills\":42", "\"seed_dropped\":0}"] {
+        assert!(block.contains(w), "{w} in {block}");
     }
 }
 

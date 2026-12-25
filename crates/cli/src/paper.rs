@@ -4056,6 +4056,7 @@ pub fn engine_loop_set_full<D: OrderDispatch>(
     pine: Option<crate::pine_boot::PineBoot>,
     pm15: Option<&crate::pm15_boot::Pm15Boot>,
     pmj: Option<&crate::pmj_boot::PmjBoot>,
+    trend: Option<&crate::trend_boot::TrendBoot>,
 ) -> EngineLoopResult {
     let mut configured = strategy_set::BIT_AI_EXEC | strategy_set::BIT_VM;
     // PVM impl-08 T19: slot 8 is configured exactly when `--pine` built its boot (F19 both ways
@@ -4068,6 +4069,9 @@ pub fn engine_loop_set_full<D: OrderDispatch>(
     }
     if pmj.is_some() {
         configured |= strategy_set::BIT_PMJ;
+    }
+    if trend.is_some() {
+        configured |= strategy_set::BIT_TREND;
     }
     if hyparb.is_some() {
         configured |= strategy_set::BIT_HYPARB;
@@ -4553,6 +4557,16 @@ pub fn engine_loop_set_full<D: OrderDispatch>(
             }
             i += 1;
         }
+    }
+    if let Some(boot) = trend {
+        // TREND: slot 10. The day clock starts from the anchor taken here.
+        if let Err(reason) = boot.apply(set.trend_mut(), core_time::WallAnchor::now()) {
+            tracing::error!(reason, "trend: the member refused its artifacts");
+            return EngineLoopResult::Failed("trend: artifacts refused by the member");
+        }
+        let c = strategy_core::StrategyCounters::trend_counters(set.trend());
+        tracing::info!("{}", crate::trend_boot::render_boot_tell(boot, &c));
+        obs.trend_state = Some((boot.state_path.clone(), boot.descriptors.clone()));
     }
     if let Some(boot) = xsd {
         // XSD-3: the wall anchor is taken HERE, once — the member's hour
@@ -5140,6 +5154,8 @@ impl Observability {
             let hcv = register_hcv_metrics(&mut reg)?;
             let vrp = register_vrp_metrics(&mut reg)?;
             let xsd = register_xsd_metrics(&mut reg)?;
+            let trend = register_trend_metrics(&mut reg)?;
+            let book = register_book_metrics(&mut reg)?;
             let bin15 = register_bin15_metrics(&mut reg)?;
             let pm15_member = register_pm15_member_metrics(&mut reg)?;
             let pmj_member = register_pmj_member_metrics(&mut reg)?;
@@ -5291,6 +5307,8 @@ impl Observability {
                 pine: None,
                 vrp,
                 xsd,
+                trend,
+                book,
                 bin15,
                 pm15_member,
                 pmj_member,
@@ -5468,6 +5486,11 @@ pub struct Observability {
     /// XSD-3: where and how the xsd member's positions are persisted.
     /// `None` = no xsd member is configured. Set by the set builder.
     pub xsd_state: Option<XsdStateSink>,
+    /// TREND: `trend-state.tsv` and the descriptor of every row. `None` = no
+    /// trend member is configured. Set by the set builder.
+    pub trend_state: Option<(std::path::PathBuf, Vec<(SymbolId, String)>)>,
+    /// BOOK: the limits over every strategy together. `None` = off.
+    pub book: Option<crate::book_boot::BookBoot>,
     /// HAR H3.4: `state-<NAME>.tsv` per long-tenor series, in the set's
     /// order. Empty = no HAR service, and the engine writes nothing. Set
     /// by the set builder from the boot bundle.
@@ -5846,6 +5869,10 @@ pub struct EngineCounters {
     pub vrp: VrpMetricIds,
     /// XSD-3: the `engine_xsd_*` family (slot 2).
     pub xsd: XsdMetricIds,
+    /// TREND: the `engine_trend_*` family (slot 10).
+    pub trend: TrendMetricIds,
+    /// BOOK: the `engine_book_*` gauges.
+    pub book: [core_metrics::GaugeId; 12],
     /// BIN15 O4b: the `engine_bin15_*` family (slot 3).
     pub bin15: Bin15MetricIds,
     /// PM15-5: the `engine_pm15_*` family (slot 9).
@@ -9149,6 +9176,80 @@ fn mirror_bin15_metrics<S: strategy_core::StrategyCounters>(
     }
 }
 
+/// BOOK: `engine_book_<name>`, one gauge per
+/// [`engine_snapshot::BookSnapshot::fields`]; zeros while the guard is off.
+fn register_book_metrics(reg: &mut core_metrics::MetricsRegistry) -> Result<[core_metrics::GaugeId; 12], &'static str> {
+    let mut ids = [core_metrics::GaugeId::default(); 12];
+    for (id, (n, _)) in ids.iter_mut().zip(engine_snapshot::BookSnapshot::default().fields()) {
+        *id = reg.register_gauge(&format!("engine_book_{n}")).map_err(|_| "register book gauge")?;
+    }
+    Ok(ids)
+}
+
+/// The guard's view as the snapshot's POD.
+fn book_snapshot(v: &engine::book_guard::BookGuardView) -> engine_snapshot::BookSnapshot {
+    engine_snapshot::BookSnapshot {
+        on: v.on,
+        stopped: v.stopped,
+        day: v.day,
+        day_pnl_1e6: v.day_pnl_1e6,
+        gross_1e6: v.gross_1e6,
+        open_1e6: v.open_1e6,
+        max_gross_1e6: v.max_gross_1e6,
+        max_day_loss_1e6: v.max_day_loss_1e6,
+        refused_gross: v.refused_gross,
+        refused_loss: v.refused_loss,
+        outside: v.outside,
+        stops: v.stops,
+    }
+}
+
+/// TREND: the `engine_trend_*` family (slot 10): one gauge per
+/// [`strategy_core::TREND_LEVELS`], one counter per
+/// [`strategy_core::TREND_TALLIES`].
+#[derive(Copy, Clone, Debug)]
+pub struct TrendMetricIds {
+    levels: [core_metrics::GaugeId; strategy_core::TREND_LEVELS.len()],
+    tallies: [core_metrics::CounterId; strategy_core::TREND_TALLIES.len()],
+}
+
+/// Register the TREND family. Boot-only.
+fn register_trend_metrics(reg: &mut core_metrics::MetricsRegistry) -> Result<TrendMetricIds, &'static str> {
+    let mut ids = TrendMetricIds {
+        levels: [core_metrics::GaugeId::default(); strategy_core::TREND_LEVELS.len()],
+        tallies: [core_metrics::CounterId::default(); strategy_core::TREND_TALLIES.len()],
+    };
+    for (id, n) in ids.levels.iter_mut().zip(strategy_core::TREND_LEVELS) {
+        *id = reg.register_gauge(&format!("engine_trend_{n}")).map_err(|_| "register trend gauge")?;
+    }
+    for (id, n) in ids.tallies.iter_mut().zip(strategy_core::TREND_TALLIES) {
+        *id = reg.register_counter(&format!("engine_trend_{n}_total")).map_err(|_| "register trend counter")?;
+    }
+    Ok(ids)
+}
+
+/// Mirror the TREND family. 5 s cadence, cold.
+fn mirror_trend_metrics<S: strategy_core::StrategyCounters>(
+    reg: &core_metrics::MetricsRegistry,
+    ids: &TrendMetricIds,
+    strat: &S,
+    last: &mut strategy_core::TrendCounters,
+) {
+    let cur = strat.trend_counters();
+    let (levels, now, was) = (cur.levels(), cur.tallies(), last.tallies());
+    let mut i = 0;
+    while i < levels.len() {
+        reg.gauge(ids.levels[i]).set(levels[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < now.len() {
+        reg.counter(ids.tallies[i]).inc(now[i].saturating_sub(was[i]));
+        i += 1;
+    }
+    *last = cur;
+}
+
 /// XSD-3: the `engine_xsd_*` family (slot 2). Counters mirror the
 /// member's cumulative [`strategy_core::XsdCounters`] as deltas; the two
 /// levels (`pairs_warm`, `positions`) are gauges.
@@ -9300,6 +9401,37 @@ fn mirror_xsd_metrics<S: strategy_core::StrategyCounters>(
     reg.gauge(ids.positions)
         .set(strat.xsd_positions_view(&mut none) as i64);
     *last = cur;
+}
+
+/// TREND: rewrite `trend-state.tsv` when the account moved (the xsd law: a
+/// quiet engine writes nothing, a failed write is logged and tried again).
+fn write_trend_state_if_changed<S: strategy_core::StrategyCounters>(
+    sink: Option<&(std::path::PathBuf, Vec<(SymbolId, String)>)>,
+    strat: &S,
+    last_epoch: &mut u64,
+    buf: &mut String,
+    last_warn_ns: &mut u64,
+    now: u64,
+) {
+    let Some((path, names)) = sink else { return };
+    let epoch = strat.trend_state_epoch();
+    if epoch == *last_epoch {
+        return;
+    }
+    let c = strat.trend_counters();
+    let account = strategy_trend::TrendAccount {
+        cash_1e6: c.cash_1e6,
+        peak_1e6: c.peak_1e6,
+        decided_day: c.decided_day,
+        stopped: c.stopped != 0,
+    };
+    let mut views = [strategy_core::TrendPositionView::default(); strategy_trend::TREND_MAX_SYMS];
+    let n = strat.trend_positions_view(&mut views) as usize;
+    crate::trend_boot::render_state(&account, names, &views[..n], buf);
+    match crate::state_file::write_atomic(path, buf) {
+        Ok(()) => *last_epoch = epoch,
+        Err(reason) => warn_state_write("trend", &reason, last_warn_ns, now),
+    }
 }
 
 /// XSD-3: rewrite `xsd-state.tsv` when the member's persisted-state
@@ -9828,6 +9960,12 @@ fn fill_snapshot<S, D>(
     // strike and the position held against it can never disagree.
     out.vrp.counters = Sc::vrp_counters(strat);
     out.vrp.view = Sc::vrp_snapshot_view(strat);
+    // TREND: slot 10.
+    out.trend = Sc::trend_counters(strat);
+    // BOOK: the limits over every strategy (zeros when off).
+    if let Some(g) = eng.book_guard() {
+        out.book = book_snapshot(g.view());
+    }
 
     // HYPARB H6: slot 0 — counters, pool rows and coin rows from ONE
     // publish instant (the rows are copied into the snapshot's own
@@ -10690,6 +10828,22 @@ where
         ai_status,
         ruleset_tables,
     );
+    // BOOK: after the members were restored, before anything trades.
+    let book_state = match obs.book.take() {
+        Some(b) => match b.build(eng.strategy()) {
+            Ok(g) => {
+                eng.set_book_guard(g);
+                Some(b.state_path)
+            }
+            Err(reason) => {
+                tracing::error!(reason, "book: refused");
+                return EngineLoopResult::Failed("book: the guard could not be built");
+            }
+        },
+        None => None,
+    };
+    let (mut book_epoch, mut book_buf, mut book_warn_ns) = (u64::MAX, String::new(), 0u64);
+    let (mut book_touch_ns, mut book_stopped) = (0u64, 0u64);
     // HYPARB H3b: the pool-event lane (empty forever when the HyperEVM
     // ingress is not spawned).
     eng.set_pool_lane(hyperevm_signal);
@@ -10842,6 +10996,13 @@ where
         vec![strategy_core::XsdPositionView::default(); strategy_xsd::XSD_MAX_TARGETS];
     let mut vrp_state_warn_ns: u64 = 0;
     let mut xsd_state_warn_ns: u64 = 0;
+    // TREND: written once at the start (a new or a trimmed account must be on
+    // disk before it trades), then whenever it moves.
+    let trend_sink = obs.trend_state.clone();
+    let mut trend_state_epoch = u64::MAX;
+    let mut trend_state_buf = String::new();
+    let mut trend_state_warn_ns: u64 = 0;
+    let mut trend_last = strategy_core::TrendCounters::default();
     // HAR H3.4: the long-tenor writer's per-series epochs start at the
     // restore's (a boot that changed nothing rewrites nothing); the buffer
     // is reused for every series.
@@ -10916,6 +11077,14 @@ where
                 &mut xsd_state_buf,
                 &mut xsd_views,
                 &mut xsd_state_warn_ns,
+                now_ns(),
+            );
+            write_trend_state_if_changed(
+                trend_sink.as_ref(),
+                eng.strategy(),
+                &mut trend_state_epoch,
+                &mut trend_state_buf,
+                &mut trend_state_warn_ns,
                 now_ns(),
             );
             if har_on_loop {
@@ -11005,6 +11174,30 @@ where
                     now,
                     &mut bn_report,
                 );
+            // BOOK: the guard's second, a line when the stop turns, and the day
+            // on disk: at once when it turns, once a minute for the profit.
+            if let (Some(path), Some(g)) = (book_state.as_deref(), eng.poll_book_guard(now, core_time::wall_ms())) {
+                if g.view().stopped != book_stopped {
+                    book_stopped = g.view().stopped;
+                    let day_pnl_usd = g.view().day_pnl_1e6 as f64 / 1e6;
+                    if book_stopped != 0 {
+                        tracing::error!(day_pnl_usd, "book: DAY LOSS limit reached — no strategy may grow a position until 00:00 UTC");
+                    } else {
+                        tracing::warn!("book: a new UTC day, the loss stop is lifted");
+                    }
+                }
+                if now.wrapping_sub(book_touch_ns) >= 60_000_000_000 {
+                    book_touch_ns = now;
+                    g.touch();
+                }
+                if g.epoch() != book_epoch {
+                    crate::book_boot::render_state(g.view(), &mut book_buf);
+                    match crate::state_file::write_atomic(path, &book_buf) {
+                        Ok(()) => book_epoch = g.epoch(),
+                        Err(reason) => warn_state_write("book", &reason, &mut book_warn_ns, now),
+                    }
+                }
+            }
             // T1(c): per-venue last-tick stamps, refreshed on the 1 s
             // cadence (the 5 s block below reads them for the age
             // gauges; the snapshot reads them for `last_tick_age_s`).
@@ -11157,6 +11350,12 @@ where
                 }
                 mirror_vrp_metrics(reg, &ids.vrp, eng.strategy(), &mut vrp_last);
                 mirror_xsd_metrics(reg, &ids.xsd, eng.strategy(), &mut xsd_last);
+                mirror_trend_metrics(reg, &ids.trend, eng.strategy(), &mut trend_last);
+                if let Some(g) = eng.book_guard() {
+                    for (id, (_, v)) in ids.book.iter().zip(book_snapshot(g.view()).fields()) {
+                        reg.gauge(*id).set(v);
+                    }
+                }
                 mirror_bin15_metrics(reg, &ids.bin15, eng.strategy(), &mut bin15_last);
                 mirror_pm15_member_metrics(reg, &ids.pm15_member, eng.strategy(), &mut pm15_last);
                 mirror_pmj_member_metrics(reg, &ids.pmj_member, eng.strategy(), &mut pmj_last);
@@ -15125,6 +15324,7 @@ mod tests {
             clob_dispatcher::PaperDispatcher::new(),
             Observability::default(),
             0,
+            None,
             None,
             None,
             None,

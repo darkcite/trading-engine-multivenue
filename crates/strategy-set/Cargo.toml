@@ -37,3 +37,5 @@ strategy-pine        = { workspace = true }
 strategy-pm15        = { workspace = true }
 # PMJ J4: the slot-11 member (H90 on the 5-minute families via Jupiter; paper).
 strategy-pmj         = { workspace = true }
+# TREND: the slot-10 member (multi-week trend on perps; PAPER ONLY).
+strategy-trend       = { workspace = true }

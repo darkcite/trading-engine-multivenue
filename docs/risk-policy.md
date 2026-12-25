@@ -20065,3 +20065,114 @@ build and restart.
 ### Rollback
 
 The previous binary. There is no switch.
+
+## TREND — slot 10: multi-week trend on perps, PAPER ONLY (ruling 2026-12-25)
+
+### The ruling
+
+Slot 10 is the trend member's and trades paper only. Live is refused three times:
+a live `[exec.slot.10]` at parse, `--arm-live 10` (or an artifact that names it) in
+`exec_boot`, and `EnableStrategy(10)` from the AI. Arming it is its own ruling. It
+joins a boot by name only (`…+trend`); `all` does not carry it.
+
+### What it does
+
+- **Once a UTC day**, 15 minutes after midnight, for the month's 30 most traded
+  coins: the mean sign of the last 7, 14, 28 and 56 days' returns times a size of
+  40 % / own yearly volatility / 30, at most 10 % of the account. A position moves
+  only when it is more than a quarter of full size away. These numbers are
+  constants of `strategy-trend`; `trend.toml` holds only how the account runs.
+- One IoC taker order per coin at its next fresh tick, 20 bps past the touch, at
+  most five tries. What does not fill waits for tomorrow. An order a limit refuses
+  is asked again a second later, and does not count as a try.
+- The account moves on fills only, and books its own fee and the venue's funding.
+  Funding is booked when the venue's next-payment time moves on, at the rate last
+  shown; a payment while the engine is down is booked once at the next boot, and a
+  second one in the same outage is missed.
+
+### What keeps it safe
+
+- **Caps:** the base tier's ($10,000 an order, $20,000 a coin) and `max_gross_usd`.
+- **The stop:** an account more than 25 % under its peak at a decision closes
+  everything and stays stopped, over restarts, until the state file is removed.
+- **Gaps hold.** A coin with a missing close or without a quote younger than ten
+  minutes is held and counted, never sold. A table that could not be refreshed
+  therefore costs a day, not the book.
+- A coin that leaves the table is closed. One the exchange no longer trades is
+  booked out at its last mark, 10 % against us. One the universe does not carry and
+  the table does not call gone refuses the boot.
+- A day is decided once: `trend-state.tsv` carries it over a restart, and an engine
+  that was down decides late.
+
+### Files, beside `~/multivenue/trend.toml`
+
+`trend-table.tsv` and `trend-seed.tsv` come from `claude_worker.trend_table`, which
+`daily-restart.sh` runs before the 00:10 UTC restart when `trend.toml` exists.
+`trend-state.tsv` is the engine's. `/state.trend`, `engine_trend_*`.
+
+### The replay
+
+`multivenue-engine trend-replay` drives the same member, boot code and state file
+through years of daily bars, one restart a day.
+`crates/cli/tests/trend_replay.rs` holds it to a second, floating-point version of
+the rule: the same coins on the same days.
+
+### Before its first boot
+
+`--strategy trend` alone boots without a Polymarket market (some networks do not
+resolve the venue); any other set still refuses. The Binance spot anchor stays
+required.
+
+Every coin of the table must be in `universe.toml` `[binance] usdm` (append, never
+reorder); the boot line says how many are not. Rollback: drop `+trend` from
+`STRATEGY`; an older binary reads slot 10 as reserved.
+
+## BOOK — two limits over every strategy together (2026-12-25)
+
+### The laws
+
+- **BOOK-1. Off unless configured.** No `~/multivenue/book.toml`, no guard, and
+  nothing changes. A file that is named or present and does not parse, and a state
+  file that does not parse, refuse the boot.
+- **BOOK-2. Gross.** Long plus short notional of the netted book, plus what is
+  ordered and not yet filled, may not pass `max_gross_usd`.
+- **BOOK-3. Day loss.** When the book has lost `max_day_loss_usd` since 00:00 UTC,
+  no order may grow a position until the next UTC day. A restart does not lift it.
+- **BOOK-4. The way out is always open.** An order that does not enlarge the netted
+  position of its instrument passes, whatever the limits say. A cancel is never
+  asked. The guard sends nothing and closes nothing.
+- **BOOK-5. On top, never instead.** Each member's caps and each live slot's E6 gate
+  stand as they are; the guard runs before any arm sees the order, paper and live
+  alike. The member reads a refusal as `Refused`.
+
+### What it counts, and what it does not
+
+- Positions: every fill the engine dispatches (paper, venue, settlement, adopted),
+  plus what xsd and trend restored at boot. Another member's position from before a
+  restart is not seen; members that hold one say so in their own state.
+- Profit is before fees and funding, at mid prices. A restored position enters at
+  its first mark, so earlier profit on it is not today's.
+- **Options and COIN-M contracts are left out**: their size times price is not US
+  dollars. Their orders pass and are counted (`outside`).
+- An order without a time to live counts as open until it fills, is cancelled or is
+  rejected. At most 256 instruments and 256 open orders; past that growth is refused.
+- It is judged per order, so a gap can still take the book past the loss limit.
+- "Shrinks" is judged against the filled position. Several orders out that each
+  shrink it can together turn it over, up to the member's own caps. An order that
+  turns a position into a larger one the other way is refused whole.
+
+### What to watch
+
+`/state.book`, `engine_book_*`; the log lines `book: the limits over all strategies
+are ON` and `book: DAY LOSS limit reached`. `book-state.tsv` is written beside the
+config, at once when the stop turns and once a minute for the profit.
+
+Rollback: remove `book.toml` and restart, or the previous binary.
+
+## REPORT — one message a day about every strategy (2026-12-25)
+
+`scripts/daily-report.py CONFIG` reads `/state` on loopback and the report files the
+paper lanes write, and queues one silent message in the notifier's inbox: profit,
+costs, exposure, and how far paper is from the backtest. It holds no key, talks to
+no exchange and not to Telegram (N-DOCTRINE stands), and writes only the inbox file
+and a copy under `keep`. A source it cannot read is named in the message.

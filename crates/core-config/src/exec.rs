@@ -1046,6 +1046,15 @@ fn finish_slot(kv: &Kv, slot: usize, line: usize) -> Result<ExecSlot, ExecError>
         )));
     }
 
+    // TREND (ruling 2026-12-25): slot 10 is PAPER ONLY, refused here like pine.
+    if s.is_live() && slot == crate::trend::TREND_SLOT {
+        return Err(err(format!(
+            "slot {slot} at line {line}: `mode = \"live\"` is refused — slot {slot} is the trend \
+             member, PAPER ONLY by ruling (2026-12-25). Arming it is its own live-arming \
+             ruling; use \"paper\" or \"off\"."
+        )));
+    }
+
     // A live slot with no venue can never dispatch anything — it would
     // refuse every order it emitted with `NoLiveRoute` and look like a
     // broken member. Refuse at parse, where the line number is.

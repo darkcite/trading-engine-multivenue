@@ -15,11 +15,11 @@ summary). Update it when a crate is added, linked or unlinked.
 - `crates/ingress-{polymarket,binance,okx,deribit,hyperliquid,bybit,mexc,rpc,hyperevm,hypercall}` —
   one thread per source, `discovery.rs` = boot REST; `crates/ingress-ai` —
   the UDS+HMAC command plane and the ruleset validator.
-- `crates/strategy-{set,core,hyparb,vm,ai-exec,vrp,xsd,bin15,xmm,hcv}` — the composed
+- `crates/strategy-{set,core,hyparb,vm,ai-exec,vrp,xsd,bin15,xmm,hcv,pine,pm15,trend,pmj,term}` — the composed
   set and its members; `strategy-{latency-arb,cross-arb,ev,rule-tree,icdp}` are
   in-tree but unlinked/off. `book-builder`, `opt-registry`,
   `options-select`, `research-artifacts`.
-- `crates/engine` — the single-threaded loop; `crates/engine-snapshot` —
+- `crates/engine` — the single-threaded loop and the book guard; `crates/engine-snapshot` —
   the seqlock `/state` snapshot; `crates/tui`.
 - `crates/notify` — `multivenue-notify`, the one-way Telegram notifier
   (NOTIFY lane, N-DOCTRINE): its own launchd job per instance, reading

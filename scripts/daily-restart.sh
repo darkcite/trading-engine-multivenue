@@ -795,6 +795,23 @@ if [ "$rotate" = 1 ] && [ -f "$HOME/multivenue/xsd.toml" ] && [ -f "$HOME/multiv
   fi
 fi
 
+# TREND (2026-12-25): slot 10's coins and official daily closes, once a UTC day
+# and before the drain, so the boot that follows decides at 00:15 UTC on
+# complete closes. Public Binance data, about a minute, no engine and no
+# database. A failure or a busy worker leaves yesterday's files: the member
+# then holds every coin whose close is missing and trades nothing.
+if [ "$rotate" = 1 ] && [ -f "$HOME/multivenue/trend.toml" ]; then
+  if pgrep -f 'claude[-_]worke[r]' >/dev/null 2>&1; then
+    echo "daily-restart: trend table skipped — worker busy (the member holds until tomorrow)" >&2
+  else
+    (
+      cd "$REPO_DIR/claude-worker" || exit 0
+      export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+      uv run python -m claude_worker.trend_table --dir "$HOME/multivenue" >&2 || true
+    )
+  fi
+fi
+
 if [ "$drain" = 1 ]; then
   if pgrep -f "multivenue-engine run" >/dev/null 2>&1; then
     echo "daily-restart: UTC $today $now_hm slots$fired — SIGTERM drain" >&2

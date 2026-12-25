@@ -148,6 +148,10 @@ enum Cmd {
     /// checks, integrity re-derivations and the venue×channel coverage
     /// matrix over one capture run directory.
     AuditReplay(AuditReplayArgs),
+    /// Offline (TREND): run the slot-10 member over a file of daily bars, one
+    /// restart a day, and print its fills and daily equity (`cli::trend_replay`
+    /// describes both formats).
+    TrendReplay(TrendReplayArgs),
     /// Offline 8h backtest harness (docs/phase-8h-design.md §3–§5):
     /// deterministic replay of PMLR capture through the real
     /// strategy-vm against a candidate ruleset. schema-1 JSON on
@@ -1277,6 +1281,23 @@ fn bn_fees(_args: &BnFeesArgs) -> ExitCode {
     not_in_build("Binance order arm", "arm-binance")
 }
 
+/// `trend-replay` flags.
+#[derive(clap::Args, Debug)]
+struct TrendReplayArgs {
+    /// The daily bars (`B` and `U` rows).
+    #[arg(long)]
+    bars: PathBuf,
+    /// The account's parameters.
+    #[arg(long)]
+    trend: PathBuf,
+    /// First day traded, days since the epoch.
+    #[arg(long)]
+    from: i64,
+    /// Last day traded.
+    #[arg(long)]
+    to: i64,
+}
+
 #[derive(Debug, Parser)]
 struct AuditReplayArgs {
     /// Capture run directory (`<MULTIVENUE_LOG_DIR>/run-<ns>`).
@@ -1854,6 +1875,19 @@ struct RunArgs {
     /// PAPER: its `paper_delay_ms` sets the paper law's keeper delay.
     #[arg(long)]
     pmj: Option<PathBuf>,
+    /// BOOK: the two limits over every strategy together
+    /// (`~/multivenue/book.toml` by default). No file at the default path = no
+    /// such limit; a named or present file that does not parse refuses the
+    /// boot. `book-state.tsv` is kept beside it.
+    #[arg(long)]
+    book: Option<PathBuf>,
+    /// TREND: how the slot-10 paper account runs (`~/multivenue/trend.toml` by
+    /// default); `trend-table.tsv`, `trend-seed.tsv` and `trend-state.tsv` are
+    /// looked for beside it. Read only when the requested mask carries the
+    /// trend bit (`--strategy …+trend`; `all` does not name it); absent or
+    /// unresolvable refuses the boot with the bit set.
+    #[arg(long)]
+    trend: Option<PathBuf>,
     /// HYPARB H5: the slot-0 parameter artifact
     /// (`~/multivenue/hyparb.toml` by default). Read only when the
     /// requested mask carries slot 0 (`--strategy hyparb` / `ai+hyparb`
@@ -2052,6 +2086,22 @@ fn main() -> ExitCode {
         Cmd::PrintConfig(args) => {
             init_tracing();
             print_config(args)
+        }
+        Cmd::TrendReplay(args) => {
+            let r = core_config::trend::load(&args.trend).map_err(|e| e.to_string()).and_then(|(file, _)| {
+                let text = std::fs::read_to_string(&args.bars).map_err(|e| format!("{}: {e}", args.bars.display()))?;
+                cli::trend_replay::run(&cli::trend_replay::parse(&text)?, &file, args.from, args.to)
+            });
+            match r {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    eprintln!("trend-replay: {reason}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Cmd::AuditReplay(args) => {
             init_tracing();
@@ -4627,6 +4677,8 @@ fn recorder_refusal(args: &RunArgs) -> Option<ExitCode> {
         ("--bin15", args.bin15.is_some()),
         ("--pm15", args.pm15.is_some()),
         ("--pmj", args.pmj.is_some()),
+        ("--trend", args.trend.is_some()),
+        ("--book", args.book.is_some()),
     ];
     let reason = cli::recorder::check_flags(&args.strategy, &given).err()?;
     error!(reason, "recorder: refused");
@@ -4705,6 +4757,7 @@ fn run(args: RunArgs) -> ExitCode {
         hl_coins: args.hl_coins.as_deref(),
         okx_depth: args.okx_depth,
         deribit_depth: args.deribit_depth,
+        pm_optional: set_mask.as_ref().is_ok_and(|m| cli::universe_boot::polymarket_optional(*m)),
     }) {
         Ok(b) => b,
         Err(reason) => {
@@ -5386,17 +5439,22 @@ fn run(args: RunArgs) -> ExitCode {
     // VM2 V4 (D-6): the live descriptor→(sym, caps) table for the v2
     // grammar's stage-time resolution — same allocation truth as the
     // instrument manifest.
-    let ai_descriptors = std::sync::Arc::new(ingress_ai::DescriptorTable::from_entries(
-        cli::options_manifest::build_descriptor_entries(
-            &boot.allocated,
-            &discovery.deribit_options,
-            &discovery.okx_options,
-            &discovery.bn_options,
-            &discovery.hypercall_options,
-            boot.okx_depth,
-            boot.deribit_depth,
-        ),
-    ));
+    let descriptor_entries = cli::options_manifest::build_descriptor_entries(
+        &boot.allocated,
+        &discovery.deribit_options,
+        &discovery.okx_options,
+        &discovery.bn_options,
+        &discovery.hypercall_options,
+        boot.okx_depth,
+        boot.deribit_depth,
+    );
+    // BOOK: what the guard over every strategy leaves alone.
+    let not_usd: Vec<core_types::SymbolId> = descriptor_entries
+        .iter()
+        .filter(|e| cli::book_boot::not_usd(&e.0))
+        .map(|e| e.1)
+        .collect();
+    let ai_descriptors = std::sync::Arc::new(ingress_ai::DescriptorTable::from_entries(descriptor_entries));
     info!(
         symbols = ai_universe.len(),
         "ai: ruleset boot-universe snapshot built"
@@ -5715,7 +5773,7 @@ fn run(args: RunArgs) -> ExitCode {
         };
         handles.push(pm_handle);
     } else {
-        // Only the recorder build gets here (`universe::assert_recordable`):
+        // The recorder build, or `trend` alone (`universe::assert_recordable`):
         // the venue stays down and its ring stays empty.
         info!("polymarket: no market configured — the feed is not started");
     }
@@ -7130,6 +7188,25 @@ fn run(args: RunArgs) -> ExitCode {
                 join_reverse(handles);
                 return ExitCode::from(1);
             }
+            // TREND: slot 10's files, against the same descriptor table.
+            let trend_boot = if cli::trend_boot::trend_wanted(requested) {
+                let b = cli::trend_boot::load_trend_boot(
+                    args.trend.as_deref(),
+                    &|d: &str| ai_descriptors.resolve(d.as_bytes()).map(|(sym, _)| sym),
+                    cli::trend_boot::today(),
+                )
+                .and_then(|b| b.ok_or_else(|| "no ~/multivenue/trend.toml and no --trend".to_owned()));
+                match b {
+                    Ok(b) => Some(b),
+                    Err(reason) => {
+                        error!(reason, "trend: requested by --strategy and refused — boot aborted");
+                        join_reverse(handles);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                None
+            };
             // The paper law's keeper delay for the 5-minute legs (slot 11's).
             let pm5_held_delay_ns = pmj_boot
                 .as_ref()
@@ -7201,6 +7278,17 @@ fn run(args: RunArgs) -> ExitCode {
             }
             // RG6: the `/state` `boot` section's regime identity.
             let mut obs = obs;
+            // BOOK: read only where strategies trade.
+            if !cli::recorder::BUILD {
+                obs.book = match cli::book_boot::load_book_boot(args.book.as_deref(), not_usd, cli::trend_boot::today()) {
+                    Ok(b) => b,
+                    Err(reason) => {
+                        error!(reason, "book: limits asked for and unreadable — boot aborted");
+                        join_reverse(handles);
+                        return ExitCode::from(1);
+                    }
+                };
+            }
             if let Some(rb) = regime_boot.as_ref() {
                 obs.boot.regime_hash = rb.hash;
                 obs.boot.regime_configured = 1;
@@ -7296,6 +7384,7 @@ fn run(args: RunArgs) -> ExitCode {
                         pine_boot,
                         pm15_boot.as_ref(),
                         pmj_boot.as_ref(),
+                        trend_boot.as_ref(),
                     )
                 }
                 // WITH `--exec`: the same loop over the compositing
@@ -7802,6 +7891,7 @@ fn run(args: RunArgs) -> ExitCode {
                                 pine_boot,
                                 pm15_boot.as_ref(),
                                 pmj_boot.as_ref(),
+                                trend_boot.as_ref(),
                             )
                         }};
                     }

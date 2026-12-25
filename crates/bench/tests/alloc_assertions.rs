@@ -24201,3 +24201,121 @@ fn pmj_member_steady_state(strike_law: u8) {
     assert_eq!(allocs, 0, "gate 136: slot 11's member and the 5-minute held law allocated {allocs} times ({bytes} B)");
     std::hint::black_box(ct);
 }
+
+/// Gate 137 (TREND, BOOK): slot 10's member and the guard over every strategy,
+/// through the real paper dispatcher, over five UTC days of a full table (30
+/// members and 34 coins on their way out): ticks, the midnight roll, the daily
+/// decision, orders admitted and refused, fills, funding. Boot is not measured.
+#[test]
+fn trend_member_and_book_guard_are_zero_alloc() {
+    use clob_dispatcher::{OrderDispatch, PaperDispatcher};
+    use core_types::{make_symbol_id, ChannelEvent, ChannelId, Price, Qty, Tick};
+    use engine::book_guard::{BookGuard, BookLimits};
+    use strategy_core::{Ctx, Strategy, StrategyCounters, SubmitErr, TrendPositionView};
+    use strategy_trend::{TrendAccount, TrendParams, TrendRow, TrendStrategy, DAY_NS, TREND_MAX_SYMS};
+
+    const D0: i64 = 20_800;
+    const S: u64 = 1_000_000_000;
+
+    struct GuardedCtx<'a> {
+        pm: &'a mut PaperDispatcher,
+        guard: &'a mut BookGuard,
+        n: &'a mut u64,
+    }
+    impl Ctx for GuardedCtx<'_> {
+        fn submit(&mut self, order: core_types::Order) -> Result<(), SubmitErr> {
+            if !self.guard.admit(&order) {
+                return Err(SubmitErr::Refused);
+            }
+            *self.n += 1;
+            self.pm.submit(&order).map_err(|_| SubmitErr::RingFull)
+        }
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    let sym_of = |i: usize| make_symbol_id(VenueId::Binance, 512 + i as u32);
+    let mut rows = Vec::new();
+    for i in 0..TREND_MAX_SYMS {
+        rows.push(TrendRow { sym: sym_of(i), member: i < 30, lot_1e6: 1_000, min_usd_1e6: 5_000_000 });
+    }
+    let params = TrendParams {
+        capital_usd_1e6: 100_000_000_000,
+        max_gross_usd_1e6: 100_000_000_000,
+        ttl_ns: 5 * S,
+        slip_1e9: 2_000_000,
+        fee_1e9: 500_000,
+        decide_after_ns: 900 * S,
+    };
+    let mut m = TrendStrategy::new();
+    m.configure(core_time::WallAnchor::new(0, 0), &params, &rows).expect("configure");
+    // A repeatable walk: 3 % a day, a sign per coin that turns twice.
+    let px_of = |i: usize, d: i64| -> i64 {
+        let mut p = 100_000_000i64;
+        let mut k = D0 - 70;
+        while k < d {
+            let up = (i as i64 + (k - D0) / 9) % 2 == 0;
+            p = if up { p * 103 / 100 } else { p * 97 / 100 };
+            k += 1;
+        }
+        p.max(1_000)
+    };
+    let mut px = [[0i64; 6]; TREND_MAX_SYMS];
+    for (i, p) in px.iter_mut().enumerate() {
+        for d in D0 - 57..D0 {
+            assert!(m.seed_close(sym_of(i), d, px_of(i, d) * 1_000));
+        }
+        for (k, x) in p.iter_mut().enumerate() {
+            *x = px_of(i, D0 + k as i64);
+        }
+    }
+    m.restore_account(&TrendAccount { cash_1e6: 100_000_000_000, peak_1e6: 100_000_000_000, decided_day: D0 - 1, stopped: false });
+    for (i, p) in px.iter().enumerate().skip(30) {
+        m.restore_position(&TrendPositionView { sym: sym_of(i), qty_1e6: 1_000_000, mark_1e6: p[0], ..Default::default() }).unwrap();
+    }
+    let mut guard = BookGuard::new(BookLimits { max_gross_1e6: 20_000_000_000, max_day_loss_1e6: 1_000_000_000_000 }, D0, 0, false);
+    for i in 30..TREND_MAX_SYMS {
+        assert!(guard.seed(sym_of(i), 1_000_000));
+    }
+    let mut pm = PaperDispatcher::new();
+    let mut n = 0u64;
+    let g = AllocGuard::new();
+    let mut day = 0usize;
+    while day < 5 {
+        // Before the decision, at it, while the orders fill, and in the evening.
+        for sec in [60u64, 899, 900, 901, 902, 903, 904, 905, 906, 40_000, 86_399] {
+            let now = (D0 as u64 + day as u64) * DAY_NS + sec * S;
+            let mut i = 0;
+            while i < TREND_MAX_SYMS {
+                let p = px[i][day + usize::from(sec > 80_000)];
+                let q = Qty::from_raw(1_000_000_000_000);
+                let t = Tick::new(now, VenueId::Binance, sym_of(i), 0, Price::from_raw(p), q, Price::from_raw(p + 1), q);
+                pm.observe_tick(&t, now);
+                guard.on_tick(&t);
+                let mut c = GuardedCtx { pm: &mut pm, guard: &mut guard, n: &mut n };
+                m.on_tick(&t, &mut c);
+                m.on_venue_event(&ChannelEvent::new(now, VenueId::Binance, ChannelId::Funding, sym_of(i), 0, 0, 100_000, (now / (8 * 3_600 * S)) as i64 + 1), &mut c);
+                i += 1;
+            }
+            {
+                let mut c = GuardedCtx { pm: &mut pm, guard: &mut guard, n: &mut n };
+                m.on_timer(now, &mut c);
+            }
+            while let Some(f) = pm.try_next_fill() {
+                guard.on_fill(&f);
+                let mut c = GuardedCtx { pm: &mut pm, guard: &mut guard, n: &mut n };
+                m.on_fill(&f, &mut c);
+            }
+            guard.poll(now, now / 1_000_000);
+        }
+        day += 1;
+    }
+    let (allocs, bytes, _) = g.delta();
+    let (k, v) = (m.trend_counters(), *guard.view());
+    assert_eq!((k.decisions, k.rolls), (5, 4), "{k:?}");
+    assert!(k.fills >= 40 && n >= k.fills && k.funding_prints > 0, "the gate must trade ({n} orders, {k:?})");
+    assert!(v.refused_gross > 0, "the guard must refuse something ({v:?})");
+    assert_eq!(allocs, 0, "gate 137: slot 10 and the book guard allocated {allocs} times ({bytes} B)");
+    std::hint::black_box((k, v));
+}

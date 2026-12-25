@@ -724,6 +724,45 @@ pub fn encode_state_json(s: &EngineSnapshot, dst: &mut [u8]) -> Result<usize, Js
     c.u64(cp.orders_io_errors);
     c.put(b"}");
 
+    // --- trend ---
+    //
+    // Additive. The account in USD ×1e6 and the member's tallies, under the
+    // names the metrics carry.
+    c.key("trend");
+    let (levels, tallies) = (s.trend.levels(), s.trend.tallies());
+    let mut i = 0;
+    while i < levels.len() {
+        if i == 0 {
+            c.put(b"{\"equity_1e6\":");
+        } else {
+            c.key(strategy_core::TREND_LEVELS[i]);
+        }
+        c.i64(levels[i]);
+        i += 1;
+    }
+    let mut i = 0;
+    while i < tallies.len() {
+        c.key(strategy_core::TREND_TALLIES[i]);
+        c.u64(tallies[i]);
+        i += 1;
+    }
+    c.put(b"}");
+
+    // --- book ---
+    c.key("book");
+    let f = s.book.fields();
+    let mut i = 0;
+    while i < f.len() {
+        if i == 0 {
+            c.put(b"{\"on\":");
+        } else {
+            c.key(f[i].0);
+        }
+        c.i64(f[i].1);
+        i += 1;
+    }
+    c.put(b"}");
+
     // --- hyparb (HYPARB H6) ---
     //
     // Additive: `"v":1` stays. The side balance, the basis per pool and

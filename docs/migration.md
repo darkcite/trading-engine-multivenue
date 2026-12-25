@@ -6,6 +6,22 @@ ripple effects the operator needs to know about.
 
 Each entry is atomic: one version bump per section. Do not batch.
 
+## 2026-12-25 — TREND takes slot 10; BOOK; two `/state` blocks
+
+**What changed** (risk policy "TREND", "BOOK")
+- Slot 10 was reserved and is `strategy-trend`, paper only. No capture carries rows
+  of another member under it. `BUILT_MASK` is `0xFFFF`; `all` stays `0x00FF`.
+- `run` gains `--trend` and `--book`; new verb `trend-replay`.
+- New files under `~/multivenue/`, each absent = off: `trend.toml` with
+  `trend-table.tsv`, `trend-seed.tsv`, `trend-state.tsv`; `book.toml` with
+  `book-state.tsv`.
+
+**Readers**
+- `/state` gains `trend` and `book`, and slot 10's name goes from `reserved` to
+  `trend`. `/metrics` gains `engine_trend_*` and `engine_book_*`. All additive: the
+  schema stays 3.
+- Rollback: the previous binary, with `+trend` out of `STRATEGY`.
+
 ## 2026-12-25 — The recorder build no longer needs a Polymarket market
 
 **What changed**

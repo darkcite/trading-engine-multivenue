@@ -446,8 +446,7 @@ fn render_strategies(f: &mut ratatui::Frame<'_>, area: ratatui::layout::Rect, s:
     f.render_widget(t, area);
 }
 
-/// S16-5: a reserved slot (10–15 since PVM impl-08 T4 built slot 8 and PM15-5
-/// built slot 9; no member) earns a row only when
+/// S16-5: a reserved slot (none since trend took slot 10) earns a row only when
 /// something is set on it — a mask bit, a gate, an order — so the panel
 /// keeps its member rows on a normal boot while an anomaly on a
 /// reserved slot still shows. A member's row always shows.
@@ -790,33 +789,14 @@ mod tests {
         FUND_POS, LEVEL_HIGH, SHAPE_CHOP, SOURCE_DECLARED, STRETCH_EXT_UP, TREND_BULL, VOL_LOW,
     };
 
+    /// Trend took slot 10 on 2026-12-25, so every slot has a member and every row
+    /// shows on an idle boot; the reserved rule stays for a slot that loses one.
     #[test]
-    fn reserved_slots_show_only_when_something_is_set_on_them() {
-        let mut s = Box::new(EngineSnapshot::empty());
-        let shown = |s: &EngineSnapshot| (0..SNAPSHOT_SLOTS).filter(|&i| slot_shown(s, i)).count();
+    fn every_slot_has_a_member_and_shows() {
+        let s = Box::new(EngineSnapshot::empty());
         assert_eq!(SNAPSHOT_SLOTS, 16);
-        // PVM impl-08 T4 (pine, slot 8), PM15-5 (pm15, slot 9), PMJ (pmj, slot 11)
-        // and TERM (12–15, O-T17): fifteen members, each row always shown.
-        assert_eq!(shown(&s), 15, "an idle boot shows the fifteen members");
-        assert!(slot_shown(&s, 8), "pine is a member");
-        assert!(slot_shown(&s, 9), "pm15 is a member");
-        assert!(slot_shown(&s, 11), "pmj is a member");
-        assert!((12..=15).all(|i| slot_shown(&s, i)), "TERM is four members");
-        // Slot 10, the one reserved slot, shows only when something is set.
-        assert!(!slot_shown(&s, 10));
-        s.boot.configured_mask = 1 << 10;
-        assert!(slot_shown(&s, 10));
-        s.boot.configured_mask = 0;
-        s.enabled_mask = 1 << 10;
-        assert!(slot_shown(&s, 10));
-        s.enabled_mask = 0;
-        s.regime.gates[10] = 1;
-        assert!(slot_shown(&s, 10));
-        s.regime.gates[10] = 0;
-        assert!(!slot_shown(&s, 10));
-        s.slots[10] = strategy_core::SlotCounters::new(0, 1, 0, 0);
-        assert!(slot_shown(&s, 10));
-        assert_eq!(shown(&s), 16);
+        assert!((0..SNAPSHOT_SLOTS).all(|i| slot_shown(&s, i)));
+        assert!(SLOT_NAMES.iter().all(|n| *n != RESERVED_SLOT_NAME));
     }
 
     #[test]

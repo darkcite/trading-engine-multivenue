@@ -405,6 +405,28 @@ pub trait StrategyCounters {
         0
     }
 
+    /// TREND (slot 10): the member's account and tallies (`engine_trend_*`,
+    /// `/state.trend`).
+    #[inline]
+    fn trend_counters(&self) -> TrendCounters {
+        TrendCounters::default()
+    }
+
+    /// TREND: moves with every change of the persisted account; the cli
+    /// rewrites `trend-state.tsv` only then.
+    #[inline]
+    fn trend_state_epoch(&self) -> u64 {
+        0
+    }
+
+    /// TREND: copy the open positions into `out`, returning how many exist.
+    /// Cold path.
+    #[inline]
+    fn trend_positions_view(&self, out: &mut [TrendPositionView]) -> u32 {
+        let _ = out;
+        0
+    }
+
     /// XSD (slot 2, statarb doc 08): the cross-sectional member's
     /// observables (`engine_xsd_*`), mirrored like [`Self::icdp_counters`].
     #[inline]
@@ -1151,6 +1173,116 @@ pub struct XsdCounters {
     pub seed_rows: u64,
     /// Seed rows dropped (unknown sym, duplicate hour, older than the ring).
     pub seed_dropped: u64,
+}
+
+/// TREND: the slot-10 member's account (levels, USD ×1e6) and tallies.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrendCounters {
+    /// Cash plus every position at its last mark (level).
+    pub equity_1e6: i64,
+    /// Cash alone, signed (level).
+    pub cash_1e6: i64,
+    /// Highest equity seen at a decision (level).
+    pub peak_1e6: i64,
+    /// Long plus short notional at the last marks (level).
+    pub gross_1e6: i64,
+    /// Notional filled since boot.
+    pub traded_usd_1e6: i64,
+    /// Fees booked since boot.
+    pub fees_usd_1e6: i64,
+    /// Funding booked since boot: positive = received.
+    pub funding_usd_1e6: i64,
+    /// UTC day of the last decision, days since the epoch; 0 = never (level).
+    pub decided_day: i64,
+    /// Open positions (level).
+    pub positions: u64,
+    /// `1` = the 25 % stop fired: everything is closed, nothing opens (level).
+    pub stopped: u64,
+    /// Daily decisions run.
+    pub decisions: u64,
+    /// Day boundaries rolled in this process.
+    pub rolls: u64,
+    /// Coins a decision wanted to move.
+    pub wanted: u64,
+    /// Fills booked.
+    pub fills: u64,
+    /// Orders that ended with part or all of them unfilled.
+    pub unfilled: u64,
+    /// Coins left short of their target after the last try.
+    pub gave_up: u64,
+    /// Changes too small for the venue's step or minimum.
+    pub under_minimum: u64,
+    /// Changes refused by a cap.
+    pub caps_rejected: u64,
+    /// Coins held because a daily close is missing.
+    pub held_no_history: u64,
+    /// Coins held because no fresh quote was there.
+    pub held_no_price: u64,
+    /// Funding payments booked.
+    pub funding_prints: u64,
+    /// Positions booked out at boot: the perp is gone.
+    pub written_off: u64,
+    /// Seeded closes that landed.
+    pub seed_rows: u64,
+    /// Seeded closes dropped.
+    pub seed_dropped: u64,
+    /// Engine time of the last level refresh (never exported).
+    pub marked_ns: u64,
+}
+
+/// The tallies of [`TrendCounters`], by the name `/state.trend` and
+/// `engine_trend_<name>_total` give them; [`TrendCounters::tallies`] answers in
+/// this order.
+pub const TREND_TALLIES: [&str; 14] = [
+    "decisions", "rolls", "wanted", "fills", "unfilled", "gave_up", "under_minimum",
+    "caps_rejected", "held_no_history", "held_no_price", "funding_prints", "written_off",
+    "seed_rows", "seed_dropped",
+];
+/// The levels, `engine_trend_<name>`; [`TrendCounters::levels`]' order.
+pub const TREND_LEVELS: [&str; 10] = [
+    "equity_1e6", "cash_1e6", "peak_1e6", "gross_1e6", "traded_usd_1e6", "fees_usd_1e6",
+    "funding_usd_1e6", "decided_day", "positions", "stopped",
+];
+
+impl TrendCounters {
+    /// [`TREND_TALLIES`]' values.
+    #[must_use]
+    pub const fn tallies(&self) -> [u64; TREND_TALLIES.len()] {
+        [
+            self.decisions, self.rolls, self.wanted, self.fills, self.unfilled, self.gave_up,
+            self.under_minimum, self.caps_rejected, self.held_no_history, self.held_no_price,
+            self.funding_prints, self.written_off, self.seed_rows, self.seed_dropped,
+        ]
+    }
+
+    /// [`TREND_LEVELS`]' values.
+    #[must_use]
+    pub const fn levels(&self) -> [i64; TREND_LEVELS.len()] {
+        [
+            self.equity_1e6, self.cash_1e6, self.peak_1e6, self.gross_1e6, self.traded_usd_1e6,
+            self.fees_usd_1e6, self.funding_usd_1e6, self.decided_day, self.positions as i64,
+            self.stopped as i64,
+        ]
+    }
+}
+
+/// One open trend position, as persisted (`trend-state.tsv`) and shown.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrendPositionView {
+    /// The perp.
+    pub sym: SymbolId,
+    /// Coins ×1e6: positive long, negative short.
+    pub qty_1e6: i64,
+    /// Last mark ×1e6.
+    pub mark_1e6: i64,
+    /// Target weight of the last decision, fraction of equity ×1e9.
+    pub weight_1e9: i64,
+    /// Funding rate last shown by the venue ×1e9.
+    pub rate_1e9: i64,
+    /// Venue time of the next funding payment, ms; 0 = not seen yet.
+    pub next_ms: i64,
 }
 
 /// HYPARB H4 counters (`engine_hyparb_*`), mirrored by the cli's generic

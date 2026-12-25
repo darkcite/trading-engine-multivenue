@@ -1,0 +1,16 @@
+# book.toml: two limits over ALL strategies together, on top of each one's own.
+#
+# Copy to ~/multivenue/book.toml to switch them on; no file, no limit. Read once
+# at boot (`--book <path>` overrides), in paper and armed boots alike. Whole US
+# dollars, both keys required.
+#
+# Only orders that make the netted position of an instrument larger can be
+# refused. Closing, reducing and cancelling always go through. Nothing is sold
+# for you: the loss stop keeps positions from growing, it does not close them.
+# It ends at the next 00:00 UTC; a restart does not lift it (book-state.tsv,
+# written beside this file). Profit is counted before fees and funding, and
+# options and coin-margined contracts are left out (docs/risk-policy.md, BOOK).
+
+[book]
+max_gross_usd = 20000       # long + short, filled or ordered
+max_day_loss_usd = 500      # lost since 00:00 UTC

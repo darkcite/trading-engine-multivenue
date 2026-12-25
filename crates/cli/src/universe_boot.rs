@@ -52,6 +52,16 @@ pub struct UniverseFlags<'a> {
     pub okx_depth: bool,
     /// `--deribit-depth` flag.
     pub deribit_depth: bool,
+    /// Boot without a Polymarket market ([`polymarket_optional`]).
+    pub pm_optional: bool,
+}
+
+/// May this set of members boot without a Polymarket market? Only `trend` alone:
+/// it reads Binance's perps, trades on paper, and some networks do not resolve
+/// Polymarket at all. Every other set of a trading build keeps the refusal.
+#[must_use]
+pub const fn polymarket_optional(mask: core_types::SlotMask) -> bool {
+    mask == strategy_set::BIT_TREND
 }
 
 /// The resolved boot universe. `allocated` carries the PM tokens,
@@ -250,7 +260,7 @@ pub fn resolve_boot_universe(f: &UniverseFlags<'_>) -> Result<BootUniverse, Stri
             }
             let mut allocated = universe::allocate_with_anchors(&u, pm_anchor, bn_anchor)
                 .map_err(|e| e.to_string())?;
-            if crate::recorder::BUILD {
+            if crate::recorder::BUILD || f.pm_optional {
                 universe::assert_recordable(&allocated).map_err(|e| e.to_string())?;
             } else {
                 universe::assert_bootable(&allocated).map_err(|e| e.to_string())?;
@@ -478,6 +488,15 @@ mod tests {
         }
         let e = resolve_boot_universe(&f).unwrap_err();
         assert!(e.contains("venue-blind"), "{e}");
+        let b = resolve_boot_universe(&UniverseFlags { pm_optional: true, ..f }).expect("trend alone");
+        assert!(b.allocated.pm_tokens.is_empty());
+        let mut slot = 0;
+        while slot < 16 {
+            let m = strategy_set::BIT_TREND | 1 << slot;
+            assert_eq!(polymarket_optional(m), m == strategy_set::BIT_TREND);
+            slot += 1;
+        }
+        assert!(!polymarket_optional(0));
     }
 
     #[test]

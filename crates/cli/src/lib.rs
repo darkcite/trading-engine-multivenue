@@ -197,6 +197,12 @@ pub mod trade_route;
 pub mod universe_boot;
 /// VRP V5: the VRP member's boot artifacts (`vrp.toml` + `vrp-seed.tsv`).
 pub mod vrp_boot;
+/// BOOK: switching the limits over every strategy on.
+pub mod book_boot;
+/// TREND: slot 10's boot artifacts and its account file.
+pub mod trend_boot;
+/// TREND: the slot-10 member over years of daily bars (`trend-replay`).
+pub mod trend_replay;
 pub mod xsd_boot;
 /// XMM XH4g: the testnet battery (`exec-smoke --hl-perp --lifecycle`).
 pub mod xmm_battery;

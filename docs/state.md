@@ -35,6 +35,15 @@ affected paragraph at each lane close; the superseded text goes to
 - **ROLLS (2026-12-25):** every market of an `outcomeMetaUpdates` push is read
   (main read the first only), with a roll watchdog and a retry. Risk policy
   "ROLLS".
+- **TREND (2026-12-25): slot 10 is built, paper only; not running anywhere.** Four
+  boots of 1 to 2.5 minutes on live feeds, in a Linux VM: it chose the same 12 coins
+  and directions as the paper account of the research program, and kept its account
+  over a restart. A night over 00:10 UTC has not been seen. On the real 2020 to
+  2026 daily bars its replay trades the same 24,676 coin-days as the research program. Needs `trend.toml` and the month's coins in
+  `universe.toml`. Risk policy "TREND".
+- **BOOK (2026-12-25):** one gross limit and one day-loss stop over all strategies,
+  off until `book.toml` exists. In one of those boots it held the book at a $300
+  limit. Risk policy "BOOK".
 - **Checks on GitHub:** `.github/workflows/gates.yml` runs the gates on Linux
   at every push to `main` and every pull request. The Mac battery stays the
   authority: Linux does not run `bench-check`.

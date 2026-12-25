@@ -196,6 +196,7 @@ dependencies = [
  "strategy-pmj",
  "strategy-rule-tree",
  "strategy-set",
+ "strategy-trend",
  "strategy-vm",
  "strategy-vrp",
  "strategy-xmm",
@@ -413,6 +414,7 @@ dependencies = [
  "strategy-rule-tree",
  "strategy-set",
  "strategy-term",
+ "strategy-trend",
  "strategy-vm",
  "strategy-vrp",
  "strategy-xmm",
@@ -2385,6 +2387,7 @@ dependencies = [
  "strategy-pm15",
  "strategy-pmj",
  "strategy-term",
+ "strategy-trend",
  "strategy-vm",
  "strategy-vrp",
  "strategy-xmm",
@@ -2399,6 +2402,16 @@ dependencies = [
  "core-time",
  "core-types",
  "ingress-term",
+ "strategy-core",
+]
+
+[[package]]
+name = "strategy-trend"
+version = "0.1.0"
+dependencies = [
+ "core-fill",
+ "core-time",
+ "core-types",
  "strategy-core",
 ]
 

@@ -15,7 +15,7 @@
 use core_types::{Fill, Order, SlotMask, MAX_STRATEGY_SLOTS};
 use strategy_core::{
     HarCounters, HarSeriesView, HcvCounters, HyparbCoinView, HyparbCounters, HyparbPoolView,
-    PineCounters, RegimeCounters, RegimeRelView, SlotCounters, VmRowView, VrpCounters,
+    PineCounters, RegimeCounters, RegimeRelView, SlotCounters, TrendCounters, VmRowView, VrpCounters,
     VrpSnapshotView, XmmCounters, XmmPerpView, HAR_VIEW_SERIES,
 };
 
@@ -30,7 +30,7 @@ use strategy_core::{
 /// **3 (S16-5, ruling S16-R6):** every per-slot array — `slots`,
 /// `regime.gates`, `exec.halted` — grows from 8 to [`SNAPSHOT_SLOTS`]
 /// (16) entries; an index means the same slot in both versions, slots
-/// 8–15 are `"reserved"` (no member; slot 8 is `"pine"` since PVM impl-08
+/// 8–15 were `"reserved"` then (no member; slot 8 is `"pine"` since PVM impl-08
 /// T4, additive). Masks were already `SlotMask`s
 /// in schema 2. The dashboard reads either version.
 pub const SNAPSHOT_SCHEMA: u32 = 3;
@@ -39,8 +39,7 @@ pub const RECENT_ORDERS: usize = 64;
 /// Fills kept in the `recent` ring.
 pub const RECENT_FILLS: usize = 64;
 /// Strategy-set slots mirrored (the wire-stable slot map): every slot
-/// a [`SlotMask`] can name — 0–7 and 9 (PM15) are the members, 8 and
-/// 10–15 are reserved (S16-R5) and read zeros. Schema 3 widened it from 8 (S16-5).
+/// a [`SlotMask`] can name; every one has a member since 2026-12-25. Schema 3 widened it from 8 (S16-5).
 pub const SNAPSHOT_SLOTS: usize = MAX_STRATEGY_SLOTS as usize;
 /// The name of a slot no member stands in — the same word
 /// `cli::exec_boot::UNBUILT_SLOT_NAME` uses (its snapshot-parity test
@@ -86,7 +85,7 @@ pub const RUN_DIR_MAX: usize = 160;
 /// (2026-10-17)** and **slot 11 is `strategy-pmj` since PMJ J4 (2026-10-18)** —
 /// each additive (`"reserved"` → a name), and **slots 12–15 are TERM's since
 /// ruling O-T17 (2026-11-01): `term-hl`, `term-bn`, `term-pm`, `term-hc`**;
-/// 10 stays reserved. This is a copy of the `strategy-set` member table's names
+/// **slot 10 is `strategy-trend`** since 2026-12-25 (paper only). This is a copy of the `strategy-set` member table's names
 /// (the snapshot crate does not link the members): the cli's
 /// `exec_boot` snapshot-parity test is the guard against drift.
 pub const SLOT_NAMES: [&str; SNAPSHOT_SLOTS] = [
@@ -100,7 +99,7 @@ pub const SLOT_NAMES: [&str; SNAPSHOT_SLOTS] = [
     "hcv",
     "pine",
     "pm15",
-    RESERVED_SLOT_NAME,
+    "trend",
     "pmj",
     "term-hl",
     "term-bn",
@@ -409,6 +408,59 @@ pub struct VrpSnapshot {
     /// The artifact, the campaign, the legs in flight and the gauges —
     /// all read at ONE instant.
     pub view: VrpSnapshotView,
+}
+
+/// BOOK: the limits over every strategy together, a copy of the engine's own
+/// view (`engine::book_guard`, which this crate cannot name). Zeros = off.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct BookSnapshot {
+    /// `1` = configured.
+    pub on: u64,
+    /// `1` = the day-loss stop holds.
+    pub stopped: u64,
+    /// UTC day of the numbers, days since the epoch.
+    pub day: i64,
+    /// Profit of that day before fees and funding, USD ×1e6.
+    pub day_pnl_1e6: i64,
+    /// Gross notional, USD ×1e6.
+    pub gross_1e6: i64,
+    /// Ordered and not yet filled, USD ×1e6.
+    pub open_1e6: i64,
+    /// The gross limit, USD ×1e6.
+    pub max_gross_1e6: i64,
+    /// The day-loss limit, USD ×1e6.
+    pub max_day_loss_1e6: i64,
+    /// Orders refused by the gross limit.
+    pub refused_gross: u64,
+    /// Orders refused by the day-loss stop.
+    pub refused_loss: u64,
+    /// Orders on instruments the guard leaves alone.
+    pub outside: u64,
+    /// Times the stop fired in this process.
+    pub stops: u64,
+}
+
+impl BookSnapshot {
+    /// Name and value of every field, in order: `/state.book` and
+    /// `engine_book_<name>`.
+    #[must_use]
+    pub const fn fields(&self) -> [(&'static str, i64); 12] {
+        [
+            ("on", self.on as i64),
+            ("stopped", self.stopped as i64),
+            ("day", self.day),
+            ("day_pnl_1e6", self.day_pnl_1e6),
+            ("gross_1e6", self.gross_1e6),
+            ("open_1e6", self.open_1e6),
+            ("max_gross_1e6", self.max_gross_1e6),
+            ("max_day_loss_1e6", self.max_day_loss_1e6),
+            ("refused_gross", self.refused_gross as i64),
+            ("refused_loss", self.refused_loss as i64),
+            ("outside", self.outside as i64),
+            ("stops", self.stops as i64),
+        ]
+    }
 }
 
 /// Pool rows `/state` carries (the first N configured; `n_pools` says how
@@ -1183,6 +1235,11 @@ pub struct EngineSnapshot {
     pub pine: PineSnapshot,
     /// The VRP member.
     pub vrp: VrpSnapshot,
+    /// TREND: slot 10's account and tallies (`/state.trend`; zeros when not
+    /// configured).
+    pub trend: TrendCounters,
+    /// BOOK: the limits over every strategy together (`/state.book`).
+    pub book: BookSnapshot,
     /// HYPARB H6: the slot-0 member.
     pub hyparb: HyparbSnapshot,
     /// HAR H3.5: the long-tenor HAR series.
@@ -1230,6 +1287,8 @@ impl EngineSnapshot {
             hcv: HcvSnapshot::default(),
             pine: PineSnapshot::default(),
             vrp: VrpSnapshot::default(),
+            trend: TrendCounters::default(),
+            book: BookSnapshot::default(),
             hyparb: HyparbSnapshot::default(),
             har: HarSnapshot::default(),
             exec: ExecSnapshot::default(),
@@ -1298,9 +1357,12 @@ mod tests {
         // 64 B line: 32,448 B, 320 B left.
         // Merged with main's O-WSG1 hold (`exec.held` 16 B and two counters) in the r40
         // merge (2026-10-29): they fit the same 64 B alignment — still 32,448 B, 320 B left.
+        // TREND's counters (200 B) and BOOK's view (96 B) take the last of it
+        // (2026-12-25): 32,768 B, 0 left. The next section raises the budget or
+        // shrinks another.
         let n = core::mem::size_of::<EngineSnapshot>();
         assert!(n <= 32 * 1024, "EngineSnapshot grew to {n} B");
-        assert_eq!(n, 32_448, "the r40 merge figure (PB2 + O-WSG1): a change states its own");
+        assert_eq!(n, 32_768, "the TREND and BOOK figure: a change states its own");
         assert_eq!(core::mem::size_of::<VmRowView>(), 48);
         assert_eq!(core::mem::size_of::<HarSnapshot>(), 2_216);
     }

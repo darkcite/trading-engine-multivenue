@@ -222,6 +222,7 @@ pub fn check(universe: Option<&Path>, artifact: Option<&Path>) -> Result<String,
         hl_coins: None,
         okx_depth: false,
         deribit_depth: false,
+        pm_optional: false,
     })?;
     // PMJ J1b: slot 9's families are the 15-minute keys only.
     let rolling = core_config::universe::pm_rolling_15m(&boot.pm_rolling);

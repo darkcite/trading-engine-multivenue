@@ -65,6 +65,7 @@ members = [
     "crates/strategy-bin15",
     "crates/strategy-pm15",
     "crates/strategy-pmj",
+    "crates/strategy-trend",
     "crates/strategy-rule-tree",
     "crates/strategy-set",
     "crates/strategy-vm",
@@ -258,6 +259,7 @@ strategy-hcv          = { path = "crates/strategy-hcv" }
 strategy-bin15        = { path = "crates/strategy-bin15" }
 strategy-pm15         = { path = "crates/strategy-pm15" }
 strategy-pmj          = { path = "crates/strategy-pmj" }
+strategy-trend        = { path = "crates/strategy-trend" }
 strategy-rule-tree    = { path = "crates/strategy-rule-tree" }
 strategy-set          = { path = "crates/strategy-set" }
 strategy-vm           = { path = "crates/strategy-vm" }

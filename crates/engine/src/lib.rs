@@ -25,6 +25,9 @@
     clippy::undocumented_unsafe_blocks
 )]
 
+pub mod book_guard;
+
+use book_guard::BookGuard;
 use std::sync::Arc;
 
 use clob_dispatcher::{DispatchError, OrderDispatch};
@@ -286,6 +289,9 @@ pub const fn fill_lane_of(venue: VenueId) -> Option<usize> {
 pub struct Engine<S: Strategy, D: OrderDispatch> {
     strat: S,
     disp: D,
+    /// The limits over every strategy together ([`book_guard`]), set by
+    /// [`Self::set_book_guard`] (boot only). `None` = off.
+    guard: Option<Box<BookGuard>>,
     /// Tick lanes indexed by `VenueId as usize` (§3.3).
     tick_lanes: [Consumer<Tick, TICK_RING_SIZE>; NUM_TICK_LANES],
     /// Venue-event lanes (WS10-A), tick-lane indexing. v1 carries
@@ -455,6 +461,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
         Self {
             strat,
             disp,
+            guard: None,
             tick_lanes,
             event_lanes,
             depth_lanes,
@@ -499,6 +506,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
             disp: &mut self.disp,
             lat: &mut self.lat,
             trig: Trigger::NONE,
+            guard: self.guard.as_deref_mut(),
             order_capture: self.order_capture.as_mut(),
             recent_orders: &mut self.recent_orders,
             lifecycle: &mut self.lifecycle,
@@ -600,10 +608,14 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                         // callback in its own order, and only the
                         // resulting position has to agree.
                         self.disp.observe_tick(&t, now);
+                        if let Some(g) = self.guard.as_deref_mut() {
+                            g.on_tick(&t);
+                        }
                         let mut ctx = EngineCtx {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::of(&t),
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -642,6 +654,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -666,6 +679,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                         disp: &mut self.disp,
                         lat: &mut self.lat,
                         trig: Trigger::NONE,
+                        guard: self.guard.as_deref_mut(),
                         order_capture: self.order_capture.as_mut(),
                         recent_orders: &mut self.recent_orders,
                         lifecycle: &mut self.lifecycle,
@@ -694,6 +708,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -746,10 +761,14 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                         // reaches the router at all: lane 3 is drained
                         // here, not through `try_next_fill`.
                         self.disp.on_fill_booked(&f);
+                        if let Some(g) = self.guard.as_deref_mut() {
+                            g.on_fill(&f);
+                        }
                         let mut ctx = EngineCtx {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -791,10 +810,14 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                     // rather than an omission at one of two call sites
                     // that would read as "paper fills do not exist".
                     self.disp.on_fill_booked(&f);
+                    if let Some(g) = self.guard.as_deref_mut() {
+                        g.on_fill(&f);
+                    }
                     let mut ctx = EngineCtx {
                         disp: &mut self.disp,
                         lat: &mut self.lat,
                         trig: Trigger::NONE,
+                        guard: self.guard.as_deref_mut(),
                         order_capture: self.order_capture.as_mut(),
                         recent_orders: &mut self.recent_orders,
                         lifecycle: &mut self.lifecycle,
@@ -824,10 +847,14 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
             if let Some(cap) = self.event_capture.as_mut() {
                 cap.append(&ev);
             }
+            if let Some(g) = self.guard.as_deref_mut() {
+                g.on_order_event(&ev);
+            }
             let mut ctx = EngineCtx {
                 disp: &mut self.disp,
                 lat: &mut self.lat,
                 trig: Trigger::NONE,
+                guard: self.guard.as_deref_mut(),
                 order_capture: self.order_capture.as_mut(),
                 recent_orders: &mut self.recent_orders,
                 lifecycle: &mut self.lifecycle,
@@ -859,10 +886,14 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                         if let Some(cap) = self.event_capture.as_mut() {
                             cap.append(&e);
                         }
+                        if let Some(g) = self.guard.as_deref_mut() {
+                            g.on_order_event(&e);
+                        }
                         let mut ctx = EngineCtx {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -910,6 +941,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                                 disp: &mut self.disp,
                                 lat: &mut self.lat,
                                 trig: Trigger::NONE,
+                                guard: self.guard.as_deref_mut(),
                                 order_capture: self.order_capture.as_mut(),
                                 recent_orders: &mut self.recent_orders,
                                 lifecycle: &mut self.lifecycle,
@@ -947,6 +979,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                                 disp: &mut self.disp,
                                 lat: &mut self.lat,
                                 trig: Trigger::NONE,
+                                guard: self.guard.as_deref_mut(),
                                 order_capture: self.order_capture.as_mut(),
                                 recent_orders: &mut self.recent_orders,
                                 lifecycle: &mut self.lifecycle,
@@ -987,6 +1020,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -1063,6 +1097,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                             disp: &mut self.disp,
                             lat: &mut self.lat,
                             trig: Trigger::NONE,
+                            guard: self.guard.as_deref_mut(),
                             order_capture: self.order_capture.as_mut(),
                             recent_orders: &mut self.recent_orders,
                             lifecycle: &mut self.lifecycle,
@@ -1087,6 +1122,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
                     disp: &mut self.disp,
                     lat: &mut self.lat,
                     trig: Trigger::NONE,
+                    guard: self.guard.as_deref_mut(),
                     order_capture: self.order_capture.as_mut(),
                     recent_orders: &mut self.recent_orders,
                     lifecycle: &mut self.lifecycle,
@@ -1125,6 +1161,28 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
     #[inline]
     pub fn drive_dispatcher_idle(&mut self) -> bool {
         self.disp.on_idle()
+    }
+
+    /// Put the two whole-book limits over every strategy. Boot only, after the
+    /// restored positions were seeded into the guard.
+    pub fn set_book_guard(&mut self, g: Box<BookGuard>) {
+        self.guard = Some(g);
+    }
+
+    /// The guard's numbers; `None` when it is off.
+    #[inline]
+    #[must_use]
+    pub fn book_guard(&self) -> Option<&BookGuard> {
+        self.guard.as_deref()
+    }
+
+    /// The guard's second: ages, the day roll, the loss stop. The caller's cold
+    /// cadence, with the wall clock in ms.
+    #[inline]
+    pub fn poll_book_guard(&mut self, now: NsTs, wall_ms: u64) -> Option<&mut BookGuard> {
+        let g = self.guard.as_deref_mut()?;
+        g.poll(now, wall_ms);
+        Some(g)
     }
 
     /// One stage's histogram (ns). Read with `percentile` (a bucket's
@@ -1447,6 +1505,7 @@ impl<S: Strategy, D: OrderDispatch> Engine<S, D> {
             disp: &mut self.disp,
             lat: &mut self.lat,
             trig: Trigger::NONE,
+            guard: self.guard.as_deref_mut(),
             order_capture: self.order_capture.as_mut(),
             recent_orders: &mut self.recent_orders,
             lifecycle: &mut self.lifecycle,
@@ -1645,6 +1704,8 @@ impl Trigger {
 /// Concrete `Ctx` passed into strategy callbacks.
 struct EngineCtx<'a, D: OrderDispatch> {
     disp: &'a mut D,
+    /// The limits over every strategy together; `None` = not configured.
+    guard: Option<&'a mut BookGuard>,
     /// T2T T0: the stage histograms and the per-order record sink.
     lat: &'a mut StageLat,
     /// T2T T0: the tick this callback runs on ([`Trigger::NONE`] if none).
@@ -1743,6 +1804,13 @@ impl<'a, D: OrderDispatch> Ctx for EngineCtx<'a, D> {
         let t_submit = now_ns();
         self.lat.decide.record(t_submit.saturating_sub(order.ts_ns));
         self.lat.member.record(t_submit.saturating_sub(self.now));
+        // Before any arm sees it. A refusal reads as the risk gate's to the
+        // member and is counted by the guard.
+        if let Some(g) = self.guard.as_deref_mut() {
+            if !g.admit(&order) {
+                return Err(SubmitErr::Refused);
+            }
+        }
         match self.disp.submit(&order) {
             Ok(()) => {
                 // T2T T0: `route` and the per-order record, accepted
@@ -1772,7 +1840,12 @@ impl<'a, D: OrderDispatch> Ctx for EngineCtx<'a, D> {
                 self.recent_orders.push(order);
                 Ok(())
             }
-            Err(e) => Err(submit_err_of(e)),
+            Err(e) => {
+                if let Some(g) = self.guard.as_deref_mut() {
+                    g.forget(order.strategy_id, order.client_oid);
+                }
+                Err(submit_err_of(e))
+            }
         }
     }
 
@@ -1798,6 +1871,9 @@ impl<'a, D: OrderDispatch> Ctx for EngineCtx<'a, D> {
     fn cancel(&mut self, req: CancelReq) -> Result<(), SubmitErr> {
         match self.disp.cancel(&req) {
             Ok(()) => {
+                if let Some(g) = self.guard.as_deref_mut() {
+                    g.on_cancel(&req);
+                }
                 self.lifecycle.cancels_ok = self.lifecycle.cancels_ok.wrapping_add(1);
                 // COPY: a 64 B Order synthesised from a 24 B CancelReq —
                 // there is no Order to borrow; the record does not
@@ -1828,6 +1904,16 @@ impl<'a, D: OrderDispatch> Ctx for EngineCtx<'a, D> {
     #[inline(always)]
     fn modify(&mut self, prev_client_oid: u64, order: Order) -> Result<(), SubmitErr> {
         let req = ModifyReq::new(prev_client_oid, order);
+        // The replacement is judged without the order it replaces, which comes
+        // back if either the guard or the arm says no.
+        let mut old = None;
+        if let Some(g) = self.guard.as_deref_mut() {
+            old = g.take(order.strategy_id, prev_client_oid);
+            if !g.admit(req.order()) {
+                g.put_back(old);
+                return Err(SubmitErr::Refused);
+            }
+        }
         match self.disp.modify(&req) {
             Ok(()) => {
                 self.lifecycle.modifies_ok = self.lifecycle.modifies_ok.wrapping_add(1);
@@ -1843,6 +1929,10 @@ impl<'a, D: OrderDispatch> Ctx for EngineCtx<'a, D> {
                 Ok(())
             }
             Err(e) => {
+                if let Some(g) = self.guard.as_deref_mut() {
+                    g.forget(req.order().strategy_id, req.order().client_oid);
+                    g.put_back(old);
+                }
                 self.lifecycle.modifies_err = self.lifecycle.modifies_err.wrapping_add(1);
                 Err(submit_err_of(e))
             }
@@ -4130,6 +4220,7 @@ mod tests {
         lc: &'a mut LifecycleCounters,
     ) -> EngineCtx<'a, LifecycleDispatcher> {
         EngineCtx {
+            guard: None,
             disp: d,
             lat,
             trig: Trigger::NONE,
@@ -4271,5 +4362,98 @@ mod tests {
         let mut b = Bare;
         assert_eq!(b.cancel(a_cancel()), Err(SubmitErr::Unsupported));
         assert_eq!(b.modify(7, an_order()), Err(SubmitErr::Unsupported));
+    }
+
+    /// BOOK: buys one unit on every tick, sells one, or waits.
+    struct OneATick {
+        way: std::rc::Rc<std::cell::Cell<Option<Side>>>,
+        oid: u64,
+        refused: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+    impl strategy_core::StrategyCounters for OneATick {}
+    impl Strategy for OneATick {
+        fn on_start<C: Ctx>(&mut self, _ctx: &mut C) -> Result<(), StrategyError> {
+            Ok(())
+        }
+        fn on_tick<C: Ctx>(&mut self, t: &Tick, ctx: &mut C) {
+            let Some(side) = self.way.get() else { return };
+            let px = if side == Side::Ask { t.bid_px } else { t.ask_px };
+            self.oid += 1;
+            let o = Order::new(t.ts_ns, VenueId::Binance, t.sym, side, 1, px, Qty::from_raw(1_000_000), self.oid)
+                .with_ttl_ns(60_000_000_000);
+            if ctx.submit(o) == Err(SubmitErr::Refused) {
+                self.refused.set(self.refused.get() + 1);
+            }
+        }
+        fn on_signal<C: Ctx>(&mut self, _s: &Signal, _ctx: &mut C) {}
+        fn on_fill<C: Ctx>(&mut self, _f: &Fill, _ctx: &mut C) {}
+        fn on_timer<C: Ctx>(&mut self, _now: NsTs, _ctx: &mut C) {}
+        fn timer_period_ns(&self) -> u64 {
+            u64::MAX
+        }
+        fn on_stop<C: Ctx>(&mut self, _ctx: &mut C) {}
+    }
+
+    /// **BOOK — the guard sits between every member and every arm.** Through the
+    /// real paper matcher: growth stops at the limit, the way out stays open,
+    /// and without a guard nothing changes.
+    #[test]
+    fn the_book_guard_stops_growth_and_never_the_way_out() {
+        for limit in [Some(300_000_000i64), None] {
+            let (way, refused) = (std::rc::Rc::new(std::cell::Cell::new(Some(Side::Bid))), std::rc::Rc::new(std::cell::Cell::new(0)));
+            let (mut tp, tc) = split_tick_lanes();
+            let (_ep, ec) = split_event_lanes();
+            let (_dp, dc) = split_depth_lanes();
+            let (_op, oc) = split_opt_lanes();
+            let (_sp, sc) = Ring::<Signal, SIGNAL_RING_SIZE>::new().split();
+            let (_fp, fc) = split_fill_lanes();
+            let (_ap, ac) = Ring::<AiCmd, AI_RING_SIZE>::new().split();
+            let (_tblp, tblc) = Ring::<RuleTableSlot, RULE_TABLE_RING_SLOTS>::new().split();
+            let strat = OneATick { way: way.clone(), oid: 0, refused: refused.clone() };
+            let mut eng = Engine::new(strat, PaperDispatcher::new(), tc, ec, dc, oc, sc, fc, ac, Arc::new(AiIngressStatus::new()), tblc);
+            if let Some(l) = limit {
+                eng.set_book_guard(BookGuard::new(
+                    book_guard::BookLimits { max_gross_1e6: l, max_day_loss_1e6: 1_000_000_000_000 },
+                    0,
+                    0,
+                    false,
+                ));
+            }
+            eng.start().unwrap();
+            let sym = core_types::make_symbol_id(VenueId::Binance, 512);
+            let mut turn = |eng: &mut Engine<OneATick, PaperDispatcher>, n: usize| {
+                let mut i = 0;
+                while i < n {
+                    let px = Price::from_raw(100_000_000);
+                    let q = Qty::from_raw(50_000_000);
+                    assert!(tp[VenueId::Binance as usize].try_push_ref(&Tick::new(now_ns(), VenueId::Binance, sym, 0, px, q, px, q)));
+                    eng.tick(16);
+                    i += 1;
+                }
+                eng.poll_book_guard(now_ns(), 0);
+            };
+            turn(&mut eng, 10);
+            match limit {
+                Some(l) => {
+                    let v = *eng.book_guard().unwrap().view();
+                    assert_eq!((v.gross_1e6, v.open_1e6), (0, l), "three of ten, ordered and not filled");
+                    assert_eq!((refused.get(), v.refused_gross), (7, 7));
+                    // Past the paper law's activation the three fill.
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    way.set(None);
+                    turn(&mut eng, 1);
+                    let v = *eng.book_guard().unwrap().view();
+                    assert_eq!((v.gross_1e6, v.open_1e6), (l, 0));
+                    way.set(Some(Side::Ask));
+                    turn(&mut eng, 3);
+                    assert_eq!(refused.get(), 7, "every sale of what is held passed");
+                    assert_eq!(eng.disp.stats().accepted, 6);
+                }
+                None => {
+                    assert!(eng.book_guard().is_none() && eng.poll_book_guard(1, 1).is_none());
+                    assert_eq!((refused.get(), eng.disp.stats().accepted), (0, 10));
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,23 @@
+# trend.toml: how the multi-week trend account runs (slot 10, PAPER ONLY).
+#
+# Copy to ~/multivenue/trend.toml and name the member: `--strategy …+trend`
+# (`all` does not name it). Read once at boot; `--trend <path>` overrides, and
+# the three data files are looked for beside it. Whole numbers only, every key
+# required. The rule itself (look-backs 7, 14, 28 and 56 days, sizes, trading
+# band, the stop at a fall of 25 %) is code, not configuration.
+#
+# Beside this file, none of them in git:
+#   trend-table.tsv  the month's coins, with the venue's size step and minimum
+#   trend-seed.tsv   official daily closes of the last 63 days
+#   trend-state.tsv  the account; written by the engine, never by hand
+# The first two come from `python -m claude_worker.trend_table`, which
+# scripts/daily-restart.sh runs before the 00:10 UTC restart when this file
+# exists. Deleting the state file starts a new account.
+
+[trend]
+capital_usd = 10000      # a new account's paper capital
+max_gross_usd = 50000    # most long + short notional (at most the 100,000 book cap)
+ttl_s = 5                # how long an order may wait for its fill
+slip_bps = 20            # limit this far past the touch
+fee_tenth_bps = 50       # taker fee booked on fills, tenths of a bp (50 = 5 bps)
+decide_after_s = 900     # decide 15 minutes after 00:00 UTC, once the restart is through

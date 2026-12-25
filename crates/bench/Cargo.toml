@@ -57,6 +57,8 @@ strategy-pm15        = { workspace = true }
 core-twaplock        = { workspace = true }
 # PMJ J4 gate 136: slot 11's member on the 5-minute pool.
 strategy-pmj         = { workspace = true }
+# TREND gate: slot 10 through the paper dispatcher under the book guard.
+strategy-trend       = { workspace = true }
 strategy-core        = { workspace = true }
 strategy-latency-arb = { workspace = true }
 strategy-ev          = { workspace = true }

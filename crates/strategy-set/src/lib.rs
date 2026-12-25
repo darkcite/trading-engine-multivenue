@@ -35,17 +35,17 @@
 //! | 7 | `strategy-hcv` | built (HC11, 2026-09-26 — Hypercall S1; lands DARK, paper only, in no configured mask, O-HC18) — configured only when `~/multivenue/hcv.toml` resolves |
 //! | 8 | `strategy-pine` | built (PVM impl-08 T4, 2026-10-16 — third-party Pine scripts; **PAPER ONLY** by ruling: `exec.toml` refuses a live slot 8 at parse, `exec_boot` refuses `--arm-live 8`); selectable by name only — `all` stays the eight production members ([`ALL_MASK`], pin:08-all-excludes-pine); an `EnableStrategy(8)` is refused (the AI never arms third-party code) |
 //! | 9 | `strategy-pm15` | built (PM15-5, 2026-10-17 — H90 on Polymarket's 15-minute up/down markets; paper first, ruling R-PM-2) — configured only when `~/multivenue/pm15.toml` resolves; not in `all` ([`ALL_MASK`]) |
-//! | 10 | — | **reserved** (S16-2, ruling S16-R5): no member; an `EnableStrategy` is refused and counted |
+//! | 10 | `strategy-trend` | built (TREND, ruling 2026-12-25 — multi-week trend on perps, one decision a day; **PAPER ONLY**: refused live at parse and by `exec_boot`, like pine) — configured only when `~/multivenue/trend.toml` + its table resolve; not in `all` ([`ALL_MASK`]); an `EnableStrategy(10)` is refused (the AI never arms it) |
 //! | 11 | `strategy-pmj` | built (PMJ J4, 2026-10-18 — H90 on Polymarket's 5-minute up/down markets through Jupiter Predict; PAPER only until a `PMJ-DUST-GATE` ruling, R-PMJ-1) — configured only when `~/multivenue/pmj.toml` resolves; not in `all` ([`ALL_MASK`]) |
-//! | 12–15 | — | **reserved** (S16-2, ruling S16-R5): no member; an `EnableStrategy` is refused and counted |
+//! | 12–15 | `strategy-term` | built (TERM, ruling O-T17, 2026-11-01 — the operator's terminal, one member per venue account; PAPER only); an `EnableStrategy` is refused and counted |
 //!
 //! Slots 0–7 are all built since HC11 (slot 7 was never assigned before,
 //! so no capture carries rows of another member under it). Slot 8 is built
 //! since PVM impl-08 T4 (2026-10-16; never assigned before either): the Pine
 //! member, PAPER ONLY, outside `all`. Slot 9 is built since PM15-5 (pm15) and
 //! slot 11 since PMJ J4 (pmj), both outside `all` too ([`ALL_MASK`] stays
-//! `0x00FF`, so [`BUILT_MASK`] is `0x0BFF`). Slots 10 and 12–15 are reserved
-//! (S16-2, ruling S16-R5): every mask is a [`core_types::SlotMask`] and every
+//! `0x00FF`). TERM took 12–15 (O-T17) and trend slot 10 (2026-12-25), so every
+//! slot is built and [`BUILT_MASK`] is `0xFFFF`. The slot type (S16-2, ruling S16-R5): every mask is a [`core_types::SlotMask`] and every
 //! per-slot array is [`core_types::MAX_STRATEGY_SLOTS`] long, but no member
 //! stands there, and an `EnableStrategy` for a reserved slot — like one past
 //! 15, and like 8 — is refused (counted). Slot 2 changed hands on 2026-09-12:
@@ -257,7 +257,7 @@ macro_rules! member_gen {
         /// Every built member's bit: the OR of the member table's rows
         /// (slots 0–7 since HC11, slot 8 — pine — since PVM impl-08 T4, slot 9 —
         /// pm15 — since PM15-5 and slot 11 — pmj — since PMJ J4, so this is
-        /// `0x0BFF`; 10 and 12–15 are reserved, S16-R5). NOT what `all` means: that
+        /// `0xFFFF` since TERM took 12–15 and trend slot 10). NOT what `all` means: that
         /// is [`ALL_MASK`] (pin:08-all-excludes-pine).
         pub const BUILT_MASK: SlotMask = $($bn)|*;
         /// The member table's rows in slot order: every member's slot,
@@ -456,11 +456,14 @@ macro_rules! member_table {
                 pine: strategy_pine::PineStrategy, "pine", None),
             (SLOT_PM15 = core_types::STRATEGY_SLOT_PM15, BIT_PM15,
                 pm15: strategy_pm15::Pm15Strategy, "pm15", None),
+            // TREND (ruling 2026-12-25): slot 10, PAPER ONLY; decides once a day.
+            (SLOT_TREND = 10, BIT_TREND,
+                trend: strategy_trend::TrendStrategy, "trend", None),
             (SLOT_PMJ = core_types::STRATEGY_SLOT_PMJ, BIT_PMJ,
                 pmj: strategy_pmj::PmjStrategy, "pmj", None),
             // TERM (ruling O-T17, 2026-11-01): the operator's terminal, one
-            // member per venue account on 12–15, PAPER on this branch (O-T18);
-            // slot 10 stays reserved. Outside `all`.
+            // member per venue account on 12–15, PAPER on this branch (O-T18).
+            // Outside `all`.
             (SLOT_TERM_HL = ingress_term::SLOT_TERM_HL, BIT_TERM_HL,
                 term_hl: strategy_term::TermHl, "term-hl", None),
             (SLOT_TERM_BN = ingress_term::SLOT_TERM_BN, BIT_TERM_BN,
@@ -489,7 +492,7 @@ pub const SET_AI_EXEC_SLOTS: usize = 64;
 // engine's fixed sym slots — so the old `SET_VM_SLOTS = 512` law
 // retired with it.)
 
-const _: () = assert!(ALL_MASK & !BUILT_MASK == 0, "`all` names only built members");
+const _: () = assert!(ALL_MASK | BUILT_MASK == BUILT_MASK, "`all` names only built members");
 
 /// The `ai` group: the AI-pushed lanes, ai-exec + vm (operator ruling
 /// 2026-09-02 — Rust-coded strategies disabled at boot; the engine
@@ -513,17 +516,18 @@ const _: () = assert!(
 /// TERM's four slots (ruling O-T17): 12 term-hl, 13 term-bn, 14 term-pm,
 /// 15 term-hc. Joined by name only, like pine, pm15 and pmj.
 pub const TERM_MASK: SlotMask = BIT_TERM_HL | BIT_TERM_BN | BIT_TERM_PM | BIT_TERM_HC;
-const _: () = assert!(TERM_MASK == 0xF000, "TERM is slots 12–15 (O-T17); slot 10 stays reserved");
+const _: () = assert!(TERM_MASK == 0xF000, "TERM is slots 12–15 (O-T17)");
 const _: () = assert!(
-    ALL_MASK & (BIT_PINE | BIT_PM15 | BIT_PMJ | TERM_MASK) == 0
-        && BUILT_MASK == ALL_MASK | BIT_PINE | BIT_PM15 | BIT_PMJ | TERM_MASK
+    ALL_MASK & (BIT_PINE | BIT_PM15 | BIT_TREND | BIT_PMJ | TERM_MASK) == 0
+        && BUILT_MASK == ALL_MASK | BIT_PINE | BIT_PM15 | BIT_TREND | BIT_PMJ | TERM_MASK
 );
 
 /// The members an unattributed (`STRATEGY_ID_NONE`) fill fans out to:
 /// every built member but pine (PVM impl-08 §2.2: slot 8 receives only the
 /// fills attributed to it, I41).
-/// TERM is excluded too: its positions follow its own attributed fills.
-pub const UNATTRIBUTED_FILL_MASK: SlotMask = BUILT_MASK & !BIT_PINE & !TERM_MASK;
+/// TERM and trend are excluded too: their accounts follow their own
+/// attributed fills.
+pub const UNATTRIBUTED_FILL_MASK: SlotMask = BUILT_MASK & !BIT_PINE & !BIT_TREND & !TERM_MASK;
 
 /// Why [`parse_strategy`] refused a `--strategy` value. Its `Display`
 /// names the fault, then the valid names.
@@ -630,7 +634,7 @@ member_table! {
     /// map, routing and boot semantics.
     pub struct StrategySet {
         /// Runtime enable mask (bits per the slot map). Only
-        /// [`BUILT_MASK`] bits are ever set: 10 and 12–15 are reserved (S16-R5).
+        /// [`BUILT_MASK`] bits are ever set (every slot is built since trend took 10).
         enabled: SlotMask,
         /// Initial mask as passed to [`Self::new`] — `on_start` validates
         /// exactly these members.
@@ -1051,6 +1055,18 @@ impl StrategySet {
         &self.vrp
     }
 
+    /// Configure the trend member (boot-only).
+    #[inline]
+    pub fn trend_mut(&mut self) -> &mut strategy_trend::TrendStrategy {
+        &mut self.trend
+    }
+
+    /// The trend member (cli: boot tells).
+    #[inline]
+    pub fn trend(&self) -> &strategy_trend::TrendStrategy {
+        &self.trend
+    }
+
     /// Configure the xsd member (boot-only).
     #[inline]
     pub fn xsd_mut(&mut self) -> &mut strategy_xsd::XsdStrategy {
@@ -1159,7 +1175,8 @@ impl StrategySet {
         // PVM impl-08 §4.7.6: the AI never arms third-party code — slot 8
         // (pine) is refused and counted like a reserved slot. Disable and
         // Halt are honoured (below, and in `on_ai`).
-        if slot == SLOT_PINE {
+        // Trend (slot 10, ruling 2026-12-25) is the operator's alone, too.
+        if slot == SLOT_PINE || slot == SLOT_TREND {
             self.enable_refused = self.enable_refused.wrapping_add(1);
             return;
         }
@@ -1169,7 +1186,7 @@ impl StrategySet {
             self.enable_refused = self.enable_refused.wrapping_add(1);
             return;
         }
-        // No member behind the slot (9–15 reserved, S16-R5; past 15 off
+        // No member behind the slot (past 15 off
         // the mask) — refuse and count.
         let bit = member_table!(@bit_of slot, {
             self.enable_refused = self.enable_refused.wrapping_add(1);
@@ -1426,6 +1443,19 @@ impl StrategyCounters for StrategySet {
 
     fn bin15_families_view(&self, out: &mut [strategy_core::Bin15FamilyView]) -> u32 {
         self.bin15.bin15_families_view(out)
+    }
+    /// TREND: slot 10's account, tallies and persisted state.
+    #[inline]
+    fn trend_counters(&self) -> strategy_core::TrendCounters {
+        self.trend.trend_counters()
+    }
+    #[inline]
+    fn trend_state_epoch(&self) -> u64 {
+        StrategyCounters::trend_state_epoch(&self.trend)
+    }
+    #[inline]
+    fn trend_positions_view(&self, out: &mut [strategy_core::TrendPositionView]) -> u32 {
+        StrategyCounters::trend_positions_view(&self.trend, out)
     }
     /// XSD-3: slot 2's observables + persisted state.
     #[inline]
@@ -2115,7 +2145,7 @@ mod tests {
         assert_eq!(
             Unknown("nope").to_string(),
             "unknown name `nope` — valid: `+`-joined names from hyparb, vrp, xsd, bin15, \
-             ai-exec, vm, xmm, hcv, pine, pm15, pmj, term-hl, term-bn, term-pm, term-hc, ai (= ai-exec+vm); or `all` alone",
+             ai-exec, vm, xmm, hcv, pine, pm15, trend, pmj, term-hl, term-bn, term-pm, term-hc, ai (= ai-exec+vm); or `all` alone",
             "the refusal names the valid set"
         );
     }
@@ -2145,9 +2175,9 @@ mod tests {
         // PVM impl-08 T4 and PM15-5 changed this pin (was `BUILT_MASK ==
         // 0x00FF`): slots 8 (pine) and 9 (pm15) are built, 10–15 reserved.
         const _: () = assert!(
-            BUILT_MASK == 0xFBFF,
+            BUILT_MASK == 0xFFFF,
             "slots 0–7 built since HC11, 8 (pine) since PVM impl-08 T4, 9 (pm15) since PM15-5, \
-             11 (pmj) since PMJ J4, 12–15 (TERM) since O-T17; 10 reserved (S16-R5)"
+             11 (pmj) since PMJ J4, 12–15 (TERM) since O-T17, 10 (trend) since 2026-12-25"
         );
         // S16-2: the reserved bits of the high byte are cleared, whole or
         // alone — they never land on the low byte's members; bit 8 is
@@ -2155,10 +2185,10 @@ mod tests {
         assert_eq!(enabled_of(0xFFFF), BUILT_MASK);
         assert_eq!(
             enabled_of(0xFF00),
-            BIT_PINE | BIT_PM15 | BIT_PMJ | TERM_MASK,
-            "of the high byte, slots 8, 9, 11 and TERM's 12–15 are built; 10 is not"
+            BIT_PINE | BIT_PM15 | BIT_TREND | BIT_PMJ | TERM_MASK,
+            "the whole high byte is built"
         );
-        assert_eq!(enabled_of(0x0400), 0, "10 is reserved");
+        assert_eq!(enabled_of(0x0400), BIT_TREND, "slot 10 is trend's, not slot 2's");
         assert_eq!(enabled_of(0xF000), TERM_MASK, "12–15 are TERM's (O-T17)");
         assert_eq!(enabled_of((1 as SlotMask) << 11), BIT_PMJ, "slot 11 is pmj's, not slot 3's");
         assert_eq!(enabled_of(0b1000_0000), BIT_HCV, "slot 7 is built (hcv since HC11)");
@@ -3274,24 +3304,24 @@ mod tests {
             assert_eq!(c.submitted, 0);
         }
 
-        /// S16-2: a gate EDGE at a reserved slot. No member can give slot
-        /// 10 a label, so the test writes one into the set; a declaration
+        /// S16-2: a gate EDGE at a slot whose member is off. Trend stores no
+        /// label, so the test writes one into the set; a declaration
         /// then flips slot 10's gate, and `refresh_gates` tests slot 10's
         /// enable bit — the shift a `u8` would land on slot 4 (ai-exec,
-        /// enabled here). Slot 12 is not enabled, so nothing is delivered
-        /// or counted, and slot 3's gate stays open. `sync_gate_on_enable`
-        /// (reached only after a successful enable, which a reserved slot
-        /// never gets) is called for slot 10 directly. (Slot 11 until PMJ
-        /// J4 built it.)
+        /// enabled here). Slot 10 is off, so nothing is delivered or
+        /// counted, and slot 3's gate stays open. `sync_gate_on_enable`
+        /// (reached only after a successful enable, which the AI never gets
+        /// at slot 10) is called for it directly.
         #[test]
-        fn s16_a_gate_edge_at_a_reserved_slot_reaches_no_member() {
-            let mut s = StrategySet::new(BUILT_MASK);
+        fn s16_a_gate_edge_at_a_slot_that_is_off_reaches_no_member() {
+            const ON: SlotMask = BUILT_MASK & !BIT_TREND;
+            let mut s = StrategySet::new(ON);
             let mut c = ctx();
             c.now = T0;
-            s.regime_labels[10] = bull_label(REGIME_OFF_SOFT);
             s.configure_regime(&params(), WallAnchor::new(T0, WALL0), T0)
                 .unwrap();
-            assert!(!s.regime_gate(10).open, "fail-closed until known");
+            // After configure, which pulls every member's own label.
+            s.regime_labels[10] = bull_label(REGIME_OFF_SOFT);
             let minute0 = s.regime().minute();
             assert_eq!(s.seed_regime(&uptrend_seed(minute0), T0), 80);
             assert!(s.regime_gate(10).open, "BULL measured: open, silently");
@@ -3305,9 +3335,9 @@ mod tests {
             assert_eq!(k.gate_changes, 0, "slot 10 is not enabled: no delivery");
             assert!(s.regime_gate(SLOT_BIN15).open, "slot 3's gate never moved");
             assert_eq!(k.gates[SLOT_BIN15 as usize], 0);
-            s.sync_gate_on_enable(12, &mut c);
+            s.sync_gate_on_enable(10, &mut c);
             assert_eq!(s.regime_counters().gate_changes, 0);
-            assert_eq!(s.enabled_mask(), BUILT_MASK);
+            assert_eq!(s.enabled_mask(), ON);
             assert_eq!(c.submitted, 0);
         }
     }
@@ -3328,12 +3358,12 @@ mod tests {
 
     /// S16-1c: every mask the members compose parses back from its names
     /// in slot order (= [`MaskNames`]), reversed, and with `ai` standing
-    /// for ai-exec + vm at either end. Masks carrying a reserved bit
-    /// (slots 10–15) name no member set and are skipped.
+    /// for ai-exec + vm at either end. A mask carrying a reserved bit names
+    /// no member set and is skipped (none is reserved since slot 10 was built).
     #[test]
     fn every_mask_round_trips_through_the_parser() {
         for mask in 1..=BUILT_MASK {
-            if mask & !BUILT_MASK != 0 {
+            if mask | BUILT_MASK != BUILT_MASK {
                 continue;
             }
             let names: Vec<&str> = MEMBERS
@@ -3368,7 +3398,7 @@ mod tests {
     fn the_member_table_is_the_slot_map() {
         let slots: Vec<u8> = MEMBERS.iter().map(|m| m.slot).collect();
         // PVM impl-08 T4 appended slot 8 (pine), PM15-5 slot 9 (pm15), PMJ J4 slot 11 (pmj).
-        assert_eq!(slots, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15], "wire-stable");
+        assert_eq!(slots, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], "wire-stable");
         assert_eq!(
             [
                 SLOT_HYPARB,
@@ -3381,9 +3411,10 @@ mod tests {
                 SLOT_HCV,
                 SLOT_PINE,
                 SLOT_PM15,
+                SLOT_TREND,
                 SLOT_PMJ
             ],
-            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
         );
         let mut or: SlotMask = 0;
         for m in MEMBERS {
@@ -3395,7 +3426,7 @@ mod tests {
         let names: Vec<&str> = MEMBERS.iter().map(|m| m.name).collect();
         assert_eq!(
             names,
-            ["hyparb", "vrp", "xsd", "bin15", "ai-exec", "vm", "xmm", "hcv", "pine", "pm15", "pmj", "term-hl", "term-bn", "term-pm", "term-hc"]
+            ["hyparb", "vrp", "xsd", "bin15", "ai-exec", "vm", "xmm", "hcv", "pine", "pm15", "trend", "pmj", "term-hl", "term-bn", "term-pm", "term-hc"]
         );
         let keys: Vec<Option<&str>> = MEMBERS.iter().map(|m| m.regime_key).collect();
         assert_eq!(
@@ -3408,6 +3439,7 @@ mod tests {
                 Some("ai_exec"),
                 None,
                 Some("xmm"),
+                None,
                 None,
                 None,
                 None,
@@ -3435,7 +3467,9 @@ mod tests {
     /// member; its own mask paths are taken by the `pine_*` tests below), the
     /// merge with PM15-5 to 10 (slot 9 is pm15's), and the r40 merge with PMJ J4
     /// the middle from 11 to 12 (slot 11 is pmj's; 12 aliases slot 4, ai-exec).
-    // Slot 10 is the only reserved slot since O-T17 put TERM on 12–15.
+    // O-T17 put TERM on 12–15 and trend took slot 10 (2026-12-25), so no slot is
+    // reserved any more. Slot 10 stays the probe: its alias is slot 2 (xsd),
+    // and the AI may not enable it, so every path below still tells an alias.
     const S16_PROBES: [u8; 1] = [10];
 
     /// `all` is still 255, every parsed mask fits `BUILT_MASK` (the low byte
@@ -3455,8 +3489,7 @@ mod tests {
         }
         for slot in S16_PROBES {
             let bit = (1 as SlotMask) << slot;
-            assert_eq!(bit & BUILT_MASK, 0, "slot {slot} has no member");
-            assert_eq!(MaskNames(bit).to_string(), "", "slot {slot} names nothing");
+            assert_eq!(MaskNames(bit).to_string(), "trend", "slot {slot} names its own member");
         }
         assert_eq!(
             MaskNames(0xFFFF).to_string(),
@@ -3519,18 +3552,18 @@ mod tests {
     /// and a no-op — vrp, bin15 and hcv (`s & 7`) stay enabled. The
     /// disable is the one set path that SHIFTS by the command's slot.
     #[test]
-    fn s16_disable_of_a_reserved_slot_clears_no_built_bit() {
+    fn s16_disable_clears_the_slots_own_bit_alone() {
         let mut s = StrategySet::new(BUILT_MASK);
         let mut c = ctx();
         for slot in S16_PROBES {
             let cmd = ai_cmd(AiCmdKind::DisableStrategy, slot);
             assert_eq!(cmd.validate_shape(), Ok(()), "slot {slot} is on the wire");
             s.on_ai(&cmd, &mut c);
-            assert_eq!(s.enabled_mask(), BUILT_MASK, "slot {} still on", slot & 7);
+            assert_eq!(s.enabled_mask(), BUILT_MASK & !BIT_TREND, "slot {} still on", slot & 7);
         }
         s.on_ai(&ai_cmd(AiCmdKind::DisableStrategy, 16), &mut c);
         s.on_ai(&ai_cmd(AiCmdKind::DisableStrategy, 200), &mut c);
-        assert_eq!(s.enabled_mask(), BUILT_MASK);
+        assert_eq!(s.enabled_mask(), BUILT_MASK & !BIT_TREND);
         assert_eq!(s.enable_refused_total(), 0, "a disable is never a refusal");
     }
 
@@ -3538,8 +3571,8 @@ mod tests {
     /// member enabled, so the `s & 7` member would take an alias — are
     /// counted unrouted and reach nobody.
     #[test]
-    fn s16_fills_and_order_events_for_a_reserved_slot_are_unrouted() {
-        let mut s = StrategySet::new(BUILT_MASK);
+    fn s16_fills_and_order_events_for_a_slot_that_is_off_are_unrouted() {
+        let mut s = StrategySet::new(BUILT_MASK & !BIT_TREND);
         let mut c = ctx();
         let sym = make_symbol_id(VenueId::Hyperliquid, 2);
         for (k, slot) in S16_PROBES.into_iter().enumerate() {
@@ -3583,7 +3616,7 @@ mod tests {
     fn pine_is_slot_8_by_name_only_and_all_excludes_it() {
         assert_eq!(SLOT_PINE, 8);
         assert_eq!(BIT_PINE, 0x0100);
-        assert_eq!(BUILT_MASK, 0xFBFF, "pine (8), pm15 (9), pmj (11) and TERM (12–15) beside 0–7");
+        assert_eq!(BUILT_MASK, 0xFFFF, "pine (8), pm15 (9), trend (10), pmj (11) and TERM (12–15) beside 0–7");
         assert_eq!(parse_strategy("all"), Ok(0x00FF));
         assert_eq!(parse_strategy("all"), Ok(ALL_MASK));
         assert_eq!(parse_strategy("pine"), Ok(BIT_PINE));

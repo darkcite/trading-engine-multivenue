@@ -2538,9 +2538,10 @@ pub fn assert_bootable(a: &AllocatedUniverse) -> Result<(), UniverseError> {
     Ok(())
 }
 
-/// [`assert_bootable`] for the recorder build, which trades nothing: a
-/// Polymarket market is optional there (some networks do not resolve the
-/// venue at all). The Binance spot anchor stays required.
+/// [`assert_bootable`] for the recorder build, which trades nothing, and for
+/// `trend` alone, which trades Binance on paper: a Polymarket market is optional
+/// there (some networks do not resolve the venue at all). The Binance spot anchor
+/// stays required.
 pub fn assert_recordable(a: &AllocatedUniverse) -> Result<(), UniverseError> {
     if a.bn_spot.is_empty() {
         return Err(err(

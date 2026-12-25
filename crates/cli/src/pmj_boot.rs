@@ -310,6 +310,7 @@ pub fn check(universe: Option<&Path>, artifact: Option<&Path>) -> Result<String,
         hl_coins: None,
         okx_depth: false,
         deribit_depth: false,
+        pm_optional: false,
     })?;
     let rolling = core_config::universe::pm_rolling_5m(&boot.pm_rolling);
     if rolling.is_empty() {

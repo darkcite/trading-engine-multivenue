@@ -193,14 +193,17 @@ pub const HCV_SLOT: usize = strategy_set::SLOT_HCV as usize;
 pub const PINE_SLOT: usize = strategy_set::SLOT_PINE as usize;
 
 /// The slots no live arm may ever name in this binary (PVM ruling
-/// 2026-10-16): the Pine member's bit.
-pub const PAPER_ONLY_MASK: SlotMask = strategy_set::BIT_PINE | strategy_set::TERM_MASK;
+/// 2026-10-16; TREND ruling 2026-12-25): pine's, trend's and TERM's bits.
+pub const PAPER_ONLY_MASK: SlotMask =
+    strategy_set::BIT_PINE | strategy_set::BIT_TREND | strategy_set::TERM_MASK;
 
 // The parser's paper-only slot is the member table's pine slot.
 const _: () = assert!(PINE_SLOT == core_config::pine::PINE_SLOT);
 // Pine (8, ruling 2026-10-16) and TERM (12–15, ruling O-T18: paper on the
 // term-t0-spike branch; live arming is its own ruling, R-T5).
-const _: () = assert!(PAPER_ONLY_MASK == ((1 as SlotMask) << PINE_SLOT) | 0xF000);
+const _: () = assert!(PAPER_ONLY_MASK == ((1 as SlotMask) << PINE_SLOT) | 0xF400);
+// The parser's trend slot is the member table's.
+const _: () = assert!(strategy_set::SLOT_TREND as usize == core_config::trend::TREND_SLOT);
 
 /// PMJ J3 (R-PMJ-1, R-PMJ-S2) and J16: slot 11 (`pmj`). A live slot 11
 /// refuses the boot — whatever venues it names — unless this binary was
@@ -823,7 +826,8 @@ pub(crate) fn resolve_gated(
     if paper_only != 0 {
         return Err(format!(
             "exec: slot {} is PAPER ONLY by ruling: the Pine member (8, third-party scripts, \
-             2026-10-16) and the TERM members (12–15, O-T18) are refused in every live arm. \
+             2026-10-16), the trend member (10, 2026-12-25) and the TERM members (12–15, O-T18) \
+             are refused in every live arm. \
              ({} marks {} live, \
              --arm-live names {}.) Arming it is its own live-arming ruling.",
             render_slot_mask(paper_only),
@@ -842,8 +846,7 @@ pub(crate) fn resolve_gated(
     let unbuilt = (artifact_mask | flag_mask) & !strategy_set::BUILT_MASK;
     if unbuilt != 0 {
         return Err(format!(
-            "exec: slots {} have no member in THIS binary (S16-R5: slots 10 and 12–15 are \
-             reserved) — refusing to arm a slot nothing trades from. ({} marks {} live, \
+            "exec: slots {} have no member in THIS binary (S16-R5) — refusing to arm a slot nothing trades from. ({} marks {} live, \
              --arm-live names {}.) A member there is its own lane and its own ruling.",
             render_slot_mask(unbuilt),
             path.display(),
@@ -3758,7 +3761,7 @@ mod tests {
         assert_eq!(describe_slots((1 << 3) | (1 << 11)), "3 (bin15), 11 (pmj)");
         assert_eq!(describe_slots((1 << 3) | (1 << 12)), "3 (bin15), 12 (term-hl)");
         assert_eq!(describe_slots(1 << 15), "15 (term-hc)");
-        assert_eq!(describe_slots(1 << 10), "10 (reserved)");
+        assert_eq!(describe_slots(1 << 10), "10 (trend)");
         assert!(slot_in(1 << 11, 11) && !slot_in(1 << 11, 3));
         assert!(!slot_in(SlotMask::MAX, 16) && !slot_in(SlotMask::MAX, 255));
     }
@@ -3801,8 +3804,6 @@ mod tests {
         assert_eq!(SLOT_NAMES[PINE_SLOT], "pine");
     }
 
-    /// **S16-R5** — a slot with no built member is never armed, from the
-    /// artifact or the flag; a paper section for it still resolves.
     #[test]
     fn term_slots_are_paper_only() {
         // O-T18: TERM is paper on this branch; `--arm-live 12` and a live
@@ -3811,34 +3812,36 @@ mod tests {
         assert!(parse_arm_live("12").is_ok(), "the flag parses; the interlock refuses it");
     }
 
+    /// **TREND ruling 2026-12-25** — slot 10 is refused in every live arm: a
+    /// live section at parse, the flag alone, the flag beside a live slot 3;
+    /// never read as slot 2 or 3. A paper section resolves and arms nothing.
+    /// (Until that day this test took slot 10 as the slot with no member;
+    /// every slot is built now, so `resolve`'s no-member refusal has no input
+    /// left and stays as the guard for a slot that loses its member.)
     #[test]
-    fn an_unbuilt_slot_is_never_armed() {
+    fn trend_slot_10_is_refused_in_every_live_arm() {
         let d = tmp();
         let live10 = MINIMAL_LIVE
             .replace("[exec.slot.3]", "[exec.slot.10]")
-            .replace("name = \"bin15\"", "name = \"reserved\"");
+            .replace("name = \"bin15\"", "name = \"trend\"");
         let p = write(&d, "exec.toml", &live10);
-        let e = resolve(Some(&p), Some("10")).unwrap_err();
-        assert!(e.contains("no member") && e.contains("[10]"), "{e}");
-        // The message renders on single spaces (its `\` continuations).
-        assert!(e.contains("are reserved) ") && e.contains("live, --arm-live"), "{e}");
-        assert!(!e.contains("  "), "{e}");
-        // The flag alone, beside an artifact arming slot 3: refused as
-        // unbuilt, never read as slot 3.
+        for flag in [Some("10"), None] {
+            let e = resolve(Some(&p), flag).unwrap_err();
+            assert!(e.contains("PAPER ONLY") && e.contains("trend"), "{flag:?}: {e}");
+            assert!(!e.contains("  "), "{e}");
+        }
         let p3 = write(&d, "exec3.toml", MINIMAL_LIVE);
-        let e = resolve(Some(&p3), Some("3,10")).unwrap_err();
-        assert!(e.contains("no member") && e.contains("[10]"), "{e}");
-        // TERM's 15 is built but paper only (O-T18): refused as such.
-        let e = resolve(Some(&p3), Some("3,15")).unwrap_err();
-        assert!(e.contains("PAPER ONLY") && e.contains("[15]"), "{e}");
-        let e = resolve(Some(&p3), Some("10")).unwrap_err();
-        assert!(e.contains("[10]"), "{e}");
+        for flag in ["3,10", "10", "3,15"] {
+            let e = resolve(Some(&p3), Some(flag)).unwrap_err();
+            assert!(e.contains("PAPER ONLY") && !e.contains("  "), "{flag}: {e}");
+        }
+        assert!(resolve(None, Some("10")).is_err(), "no --exec: refused too");
         assert!(resolve(Some(&p3), Some("3")).unwrap().unwrap().slot_live(3));
-        // A paper section for a reserved slot arms nothing and resolves.
-        let paper12 = write(&d, "exec12.toml", "[exec]\n[exec.slot.10]\nmode = \"paper\"\n");
-        let b = resolve(Some(&paper12), None).unwrap().unwrap();
+        let paper = write(&d, "paper10.toml", "[exec]\n[exec.slot.10]\nmode = \"paper\"\n");
+        let b = resolve(Some(&paper), None).unwrap().unwrap();
         assert_eq!(b.live_mask, 0);
-        assert_eq!(b.route.mode_at(12), Some(ExecMode::Paper));
+        assert_eq!(b.route.mode_at(10), Some(ExecMode::Paper));
+        assert_eq!(strategy_set::BUILT_MASK, SlotMask::MAX, "no slot without a member");
     }
 
     /// **S16-3** — `ExecBoot`'s live questions read bit `s` as slot `s`

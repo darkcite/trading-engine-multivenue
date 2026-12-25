@@ -51,7 +51,7 @@ mod snapshot;
 
 pub use cell::SnapshotCell;
 pub use json::{encode_state_json, JsonOverflow, STATE_JSON_MAX};
-pub use snapshot::{
+pub use snapshot::{ BookSnapshot,
     bn_mode_word, congestion_word, deadman_availability_word, halt_reason_word, hold_word,
     sweep_word,
     AiSnapshot, ArmSnapshot, BinanceGwSnapshot, BootInfo, CaptureSnapshot, EngineSnapshot,

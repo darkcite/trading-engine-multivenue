@@ -18,7 +18,7 @@ MacBook (an Air M5 since 2026-11-05) on free-tier APIs. Claude (the `claude-work
 in-session) is an **offline strategy researcher** — never in the hot path.
 
 Slots (`crates/strategy-set`: one `member_table!` row and one `SlotMask`
-(u16) bit each; `BUILT_MASK` 0x0BFF, `ALL_MASK` = `all` 0x00FF; timers per
+(u16) bit each; `BUILT_MASK` 0xFFFF, `ALL_MASK` = `all` 0x00FF; timers per
 slot): 0 hyparb (HyperEVM AMM ↔ HL Core arb; needs `~/multivenue/hyparb.toml`
 + the pool ingress; EVM writes TESTNET only, chain 998) · 1 vrp · 2 xsd ·
 3 bin15 (HIP-4 15-minute binaries, H90 late law only) · 4 ai-exec (AI door
@@ -30,9 +30,12 @@ scripts, `strategy-pine`, PVM impl-08; PAPER only — boots with `--pine
 and for the AI's enable; not in `all`) · 9 pm15 (H90 on Polymarket
 15-minute up/down; needs `pm15.toml`; not in `all`) · 11 pmj (H90 on
 Polymarket 5-minute up/down through Jupiter Predict; needs `pmj.toml`;
-PAPER only — a live slot 11 refuses the boot; not in `all`). Slots 10 and
-12–15 are RESERVED: arming one is refused; a member there needs its own
-ruling (S16-R5). `latency-arb` and `icdp` are unlinked and refuse the boot.
+PAPER only — a live slot 11 refuses the boot; not in `all`) · 10 trend
+(multi-week trend on perps, one decision a day; needs `trend.toml`; PAPER
+only — live is refused like slot 8's; not in `all`) · 12–15 TERM (the
+operator's terminal, PAPER only). Two limits over all slots together:
+`book.toml` (risk-policy "BOOK"), off when absent. `latency-arb` and `icdp`
+are unlinked and refuse the boot.
 Paper/live, caps and boot tells per slot: `/state`, `docs/state.md`, the
 slot's risk-policy section.
 

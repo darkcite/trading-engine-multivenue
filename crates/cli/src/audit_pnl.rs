@@ -152,9 +152,8 @@ pub const AUDIT_PNL_VERSION: u32 = 2;
 ///
 /// The names are the member table's ([`crate::exec_boot::SLOT_NAMES`],
 /// derived from `strategy_set::MEMBERS`): slot 8 is `pine` since PVM
-/// impl-08 T4, slots 9–15 (S16) read
-/// `reserved` — no member stands there, so a row under one is an
-/// anomaly worth seeing by its number rather than as `unknown`.
+/// impl-08 T4 and slot 10 `trend` since 2026-12-25; a slot without a
+/// member would read `reserved`.
 fn strategy_label(id: u8) -> &'static str {
     match id {
         0xFF => "unattributed",
@@ -2580,7 +2579,7 @@ mod tests {
     use super::*;
 
     /// S16-5: sixteen slot labels — the members at 0–8 (8 = pine since PVM
-    /// impl-08 T4), `reserved` at 9–15 — and the two sentinels past them.
+    /// impl-08 T4), through TERM at 12–15 — and the two sentinels past them.
     #[test]
     fn strategy_labels_cover_sixteen_slots() {
         let members = [
@@ -2595,11 +2594,7 @@ mod tests {
         for (id, name) in [(12, "term-hl"), (13, "term-bn"), (14, "term-pm"), (15, "term-hc")] {
             assert_eq!(strategy_label(id), name, "slot {id} (O-T17)");
         }
-        for id in 10..MAX_STRATEGY_SLOTS {
-            if id == 10 {
-                assert_eq!(strategy_label(id), "reserved", "slot {id}");
-            }
-        }
+        assert_eq!(strategy_label(10), "trend");
         assert_eq!(strategy_label(MAX_STRATEGY_SLOTS), "unknown");
         assert_eq!(strategy_label(0xFE), "unknown");
         assert_eq!(strategy_label(0xFF), "unattributed");
