@@ -84,7 +84,11 @@ and only then leaves the note on the host. The ssh login needs
 - Checked once by hand on Ubuntu 24.04 (24 December 2026, in a container, so
   systemd itself did not run): `host-setup.sh` as root, the daily pack as `mv`,
   the pull through `sudo`, and `systemd-analyze verify` over every unit.
-- NOT checked: a complete boot and a run on live public feeds from Linux, and
-  `capture-catalog` over what it writes. Do one of at most two
-  hours before trusting a recorder host, and compare its tick counts with the
-  Mac's run of the same window.
+- Checked once on live public feeds, on a Mac (25 December 2026, 20 minutes):
+  Binance and Hyperliquid, no reconnect, no parse error, a clean stop;
+  `capture-catalog` reads the run; every price change of three Hyperliquid coins
+  equals an independent recorder's, in order. About 100 MB for three Binance
+  symbols and four Hyperliquid coins.
+- NOT checked: the same from Linux. Do one of at most two hours before trusting
+  a recorder host, and compare its tick counts with the Mac's run of the same
+  window.

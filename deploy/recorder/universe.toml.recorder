@@ -2,8 +2,9 @@
 # Grammar and every other section: universe.toml.example. Append, never
 # reorder: the symbol ids are file-order ordinals.
 [polymarket]
-# The config loader wants one static market; replace it with one you follow.
-markets = ["57748138085022719760345772310040703848567377822400132842014290209986511882046"]
+# Optional in the recorder build: with no market the Polymarket feed is not
+# started and its address is never looked up (some networks refuse it).
+markets = []
 rolling = []
 
 [binance]

@@ -27,8 +27,14 @@ affected paragraph at each lane close; the superseded text goes to
   the repo root), rebuild `target/release` (G0), re-measure the venue
   latencies (this host is not the one in `docs/venue-latency.md`), and re-cut
   the bench baseline — `make bench-check` compares against the old Mac's.
-- The recorder build has run offline only. Give it one run of up to two hours
-  on live feeds before relying on it.
+- **The recorder build ran on live feeds for the first time on 2026-12-25**, 20
+  minutes on this host: Binance and Hyperliquid, 1,411,758 ticks, no reconnect,
+  no parse error, a clean stop. The Hyperliquid price changes of BTC, ETH and SOL
+  equal an independent recorder's, in order. It needs no Polymarket market any
+  more (this network does not resolve that venue). Not yet run on Linux.
+- **ROLLS (2026-12-25):** every market of an `outcomeMetaUpdates` push is read
+  (main read the first only), with a roll watchdog and a retry. Risk policy
+  "ROLLS".
 - **Checks on GitHub:** `.github/workflows/gates.yml` runs the gates on Linux
   at every push to `main` and every pull request. The Mac battery stays the
   authority: Linux does not run `bench-check`.

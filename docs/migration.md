@@ -6,6 +6,32 @@ ripple effects the operator needs to know about.
 
 Each entry is atomic: one version bump per section. Do not batch.
 
+## 2026-12-25 — The recorder build no longer needs a Polymarket market
+
+**What changed**
+- `profile-recorder` boots with an empty or absent `[polymarket] markets`: that
+  feed is not started and its `/state` row stays down. One Binance spot symbol is
+  still required (`core_config::universe::assert_recordable`).
+- Every other build still refuses such a universe ("venue-blind").
+- `deploy/recorder/universe.toml.recorder` now lists no market.
+
+## 2026-12-25 — ROLLS: every element of an `outcomeMetaUpdates` push, the roll watchdog and its retry
+
+**What changed** (risk policy "ROLLS")
+- `ingress_hyperliquid::HlOutcomeMetaElems` / `HlMetaElem`: a zero-alloc cursor
+  over a push's `data` array; the run loop applies every element in order.
+- `run_loop::RunResult` gains `RollOverdue` and `RollRetry`; the constants are
+  `HL_ROLL_OVERDUE_NS` (30 s), `HL_ROLL_RETRY_NS` (60 s), `HL_ROLL_RETRIES_MAX`
+  (3) and `HL_ROLL_RETRY_QUIET_NS` (40 s).
+
+**Readers**
+- `/metrics` gains `engine_ingress_hyperliquid_roll_overdue_total` and
+  `engine_ingress_hyperliquid_roll_retries_total`.
+- `rolls_total`, `rolls_ignored_unmatched_total` and `msgs_total` count elements.
+- Capture: one `OutcomeMeta` event per element (was one per push), and an
+  `InstrumentRoll` for each that rolls or settles a family. No layout changes.
+- Rollback: the previous binary.
+
 ## 2026-10-25 — T2T T1: the hot window, the precomputed-nonce signer, smoke phase C
 
 **What changed** (plan `t2t-plan-2026-10-25` T1; risk policy "T2T T1")

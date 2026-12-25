@@ -2538,6 +2538,19 @@ pub fn assert_bootable(a: &AllocatedUniverse) -> Result<(), UniverseError> {
     Ok(())
 }
 
+/// [`assert_bootable`] for the recorder build, which trades nothing: a
+/// Polymarket market is optional there (some networks do not resolve the
+/// venue at all). The Binance spot anchor stays required.
+pub fn assert_recordable(a: &AllocatedUniverse) -> Result<(), UniverseError> {
+    if a.bn_spot.is_empty() {
+        return Err(err(
+            0,
+            "no Binance spot symbols configured — the latency-arb pair anchor is required in the recorder too",
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------
@@ -2587,6 +2600,24 @@ rolling = ["out:BTC:15m", "native:ETH:1d"]
 map = ["0:0", "1:1"]
 "##
         )
+    }
+
+    #[test]
+    fn a_recorder_needs_no_polymarket_market_and_an_engine_does() {
+        let alloc = |src: &str| {
+            allocate_with_anchors(&parse(src).unwrap(), LEGACY_PM_ANCHOR_SYM, LEGACY_BN_ANCHOR_SYM)
+                .unwrap()
+        };
+        for src in [
+            "[binance]\nspot = [\"btcusdt\"]\n",
+            "[polymarket]\nmarkets = []\n[binance]\nspot = [\"btcusdt\"]\n",
+        ] {
+            let a = alloc(src);
+            assert!(assert_recordable(&a).is_ok());
+            assert!(assert_bootable(&a).unwrap_err().to_string().contains("venue-blind"));
+        }
+        let a = alloc(&format!("[polymarket]\nmarkets = [\"{T1}\"]\n"));
+        assert!(assert_recordable(&a).is_err(), "the Binance anchor stays");
     }
 
     #[test]

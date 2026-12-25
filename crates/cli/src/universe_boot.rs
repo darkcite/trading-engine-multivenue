@@ -250,7 +250,11 @@ pub fn resolve_boot_universe(f: &UniverseFlags<'_>) -> Result<BootUniverse, Stri
             }
             let mut allocated = universe::allocate_with_anchors(&u, pm_anchor, bn_anchor)
                 .map_err(|e| e.to_string())?;
-            universe::assert_bootable(&allocated).map_err(|e| e.to_string())?;
+            if crate::recorder::BUILD {
+                universe::assert_recordable(&allocated).map_err(|e| e.to_string())?;
+            } else {
+                universe::assert_bootable(&allocated).map_err(|e| e.to_string())?;
+            }
             // M1a override law extended (M2.1/M2.2): an explicit
             // per-venue symbols flag replaces that venue's WHOLE
             // config section, options policy included.
@@ -465,6 +469,13 @@ mod tests {
             config_src: Some(src),
             ..UniverseFlags::default()
         };
+        if crate::recorder::BUILD {
+            // The recorder trades nothing: the other venues are enough.
+            let b = resolve_boot_universe(&f).expect("a recorder without Polymarket");
+            assert!(b.allocated.pm_tokens.is_empty());
+            assert_eq!(b.allocated.bn_spot.len(), 1);
+            return;
+        }
         let e = resolve_boot_universe(&f).unwrap_err();
         assert!(e.contains("venue-blind"), "{e}");
     }

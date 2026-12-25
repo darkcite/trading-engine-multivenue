@@ -5143,11 +5143,17 @@ fn run(args: RunArgs) -> ExitCode {
     // -- Resolve endpoints --
     // Path fixed 2026-08-14 (8d live test): the real-time host serves the
     // market channel at `/ws/market`; `/ws/` returns HTTP 404.
-    let pm_ep = match WssEndpoint::resolve(&cfg.polymarket_clob_host, 443, "/ws/market") {
-        Ok(e) => e,
-        Err(e) => {
-            error!(error = ?e, "polymarket DNS failed");
-            return ExitCode::from(1);
+    // With no market (the recorder build) nothing connects, so nothing is
+    // looked up: some networks refuse this name.
+    let pm_ep = if boot.allocated.pm_tokens.is_empty() {
+        None
+    } else {
+        match WssEndpoint::resolve(&cfg.polymarket_clob_host, 443, "/ws/market") {
+            Ok(e) => Some(e),
+            Err(e) => {
+                error!(error = ?e, "polymarket DNS failed");
+                return ExitCode::from(1);
+            }
         }
     };
     // (Binance endpoint resolution happens at spawn below — the M1
@@ -5668,45 +5674,51 @@ fn run(args: RunArgs) -> ExitCode {
     // D1 fix + M1 multi-market: the PM symbol map carries EVERY
     // configured token id → sym pair. Venue-wide REST discovery
     // (above) validated each against the live venue.
-    let pm_map = ingress_polymarket::run_loop::SymbolMap::from_pairs(
-        boot.allocated
+    if let (Some(first), Some(pm_ep)) = (boot.allocated.pm_tokens.first(), pm_ep) {
+        let pm_map = ingress_polymarket::run_loop::SymbolMap::from_pairs(
+            boot.allocated
+                .pm_tokens
+                .iter()
+                .map(|t| (t.token_id.clone().into_bytes(), t.sym)),
+        );
+        info!(
+            markets = boot.allocated.pm_tokens.len(),
+            first_sym = first.sym,
+            "polymarket: symbol map configured"
+        );
+        let pm_id_bytes: Vec<Vec<u8>> = boot
+            .allocated
             .pm_tokens
             .iter()
-            .map(|t| (t.token_id.clone().into_bytes(), t.sym)),
-    );
-    info!(
-        markets = boot.allocated.pm_tokens.len(),
-        first_sym = boot.allocated.pm_tokens[0].sym,
-        "polymarket: symbol map configured"
-    );
-    let pm_id_bytes: Vec<Vec<u8>> = boot
-        .allocated
-        .pm_tokens
-        .iter()
-        .map(|t| t.token_id.clone().into_bytes())
-        .collect();
-    let pm_handle = match spawn_polymarket(
-        pm_ep,
-        tls_config.clone(),
-        pm_map,
-        pm_id_bytes,
-        stale_after_ms[core_types::VenueId::Polymarket as usize],
-        pm_prod,
-        statuses.polymarket.clone(),
-        1,
-        &run_dir,
-        epoch_ns,
-        raw_tap_cfg.pm,
-        capture_metrics_for(obs.counter_ids.as_ref().map(|c| c.capture_pm)),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            error!(error = ?e, "polymarket: capture open failed");
-            join_reverse(handles);
-            return ExitCode::from(1);
-        }
-    };
-    handles.push(pm_handle);
+            .map(|t| t.token_id.clone().into_bytes())
+            .collect();
+        let pm_handle = match spawn_polymarket(
+            pm_ep,
+            tls_config.clone(),
+            pm_map,
+            pm_id_bytes,
+            stale_after_ms[core_types::VenueId::Polymarket as usize],
+            pm_prod,
+            statuses.polymarket.clone(),
+            1,
+            &run_dir,
+            epoch_ns,
+            raw_tap_cfg.pm,
+            capture_metrics_for(obs.counter_ids.as_ref().map(|c| c.capture_pm)),
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                error!(error = ?e, "polymarket: capture open failed");
+                join_reverse(handles);
+                return ExitCode::from(1);
+            }
+        };
+        handles.push(pm_handle);
+    } else {
+        // Only the recorder build gets here (`universe::assert_recordable`):
+        // the venue stays down and its ring stays empty.
+        info!("polymarket: no market configured — the feed is not started");
+    }
 
     // Binance: the legacy single-stream lane for one-symbol boots
     // (byte-identical pre-M1, soak-proven), the M1 multi-connection
