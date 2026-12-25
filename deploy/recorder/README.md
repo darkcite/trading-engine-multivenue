@@ -89,6 +89,12 @@ and only then leaves the note on the host. The ssh login needs
   `capture-catalog` reads the run; every price change of three Hyperliquid coins
   equals an independent recorder's, in order. About 100 MB for three Binance
   symbols and four Hyperliquid coins.
-- NOT checked: the same from Linux. Do one of at most two hours before trusting
-  a recorder host, and compare its tick counts with the Mac's run of the same
-  window.
+- Checked on Linux (Ubuntu, aarch64, a virtual machine on the Mac, 25 December
+  2026): three runs of 2.5 minutes, 1.28 million ticks, a clean stop each time.
+  Against the independent recorder: in the quiet one every price change of BTC, ETH
+  and SOL is the same, in the busy one the number of updates is (2,090 of 2,090;
+  the venue's servers now and then send two sockets the same moment some 60 ms
+  apart). The third crossed a quarter
+  hour: both 15-minute markets rolled, with quotes 5 s after the expiry.
+- NOT checked: a long run on the host that will be rented, under systemd. Do one of
+  at most two hours before trusting it.

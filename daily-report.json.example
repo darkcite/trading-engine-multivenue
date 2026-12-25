@@ -1,0 +1,13 @@
+{
+  "inbox": "~/multivenue/state/notify/inbox",
+  "keep": "~/multivenue/daily-report",
+  "sources": [
+    {"name": "Engine", "kind": "engine", "state": "http://127.0.0.1:9191/state"},
+    {
+      "name": "BIN15", "kind": "pnl", "reports": "~/multivenue/worker/reports",
+      "entries": {"file": "~/multivenue/worker/bin15/late_entries.tsv", "ns_column": 0, "bucket_s": 900},
+      "fills": {"file": "~/multivenue/worker/bin15/paper-pnl.tsv", "ns_column": 2, "bucket_s": 900}
+    },
+    {"name": "Trend", "kind": "account", "dir": "~/multivenue/trend-paper/data", "model_bps": 10}
+  ]
+}
