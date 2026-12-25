@@ -2886,6 +2886,11 @@ pub fn spawn_hyperliquid(
             let mut keepalive = Keepalive::new(HL_KEEPALIVE);
             let mut backoff = Backoff::default_for_ingress(core_id as u64 + 1);
             let mut last_rediscovery_ns: Option<u64> = None;
+            // ROLLWATCH: the session just ended on the roll watchdog — its
+            // re-discovery is the point, so the once-a-minute throttle
+            // does not apply (the watchdog fires at most once per stuck
+            // instance, so this cannot become a fetch storm).
+            let mut force_rediscovery = false;
             while !shutdown_requested() {
                 status.set_state(IngressState::Connecting);
                 // Reconnect hygiene (2026-09-26): a family on a settled
@@ -2919,10 +2924,12 @@ pub fn spawn_hyperliquid(
                     );
                 }
                 let now = now_ns();
-                let due = match last_rediscovery_ns {
-                    Some(at) => now.saturating_sub(at) >= HL_REDISCOVERY_MIN_INTERVAL_NS,
-                    None => true,
-                };
+                let due = force_rediscovery
+                    || match last_rediscovery_ns {
+                        Some(at) => now.saturating_sub(at) >= HL_REDISCOVERY_MIN_INTERVAL_NS,
+                        None => true,
+                    };
+                force_rediscovery = false;
                 if driver.families_awaiting() > 0 && due && !shutdown_requested() {
                     last_rediscovery_ns = Some(now);
                     let bound = rediscover_hl_families(
@@ -3005,6 +3012,25 @@ pub fn spawn_hyperliquid(
                 if matches!(res, hwl::RunResult::Stale) {
                     tracing::warn!("hl: staleness trip — reconnecting for fresh snapshots");
                 }
+                // ROLLWATCH: the roll watchdog — one line per firing.
+                if matches!(res, hwl::RunResult::RollOverdue) {
+                    let (family, outcome) = driver.last_roll_overdue().unwrap_or((usize::MAX, 0));
+                    tracing::warn!(
+                        family,
+                        outcome,
+                        overdue_s = hwl::HL_ROLL_OVERDUE_NS / 1_000_000_000,
+                        "hl: roll overdue — a family's instance expired with no successor rolled in; reconnecting to re-discover"
+                    );
+                    force_rediscovery = true;
+                }
+                // ROLLRETRY: the successor is still missing.
+                if matches!(res, hwl::RunResult::RollRetry) {
+                    tracing::warn!(
+                        awaiting = driver.families_awaiting(),
+                        "hl: a family still has no successor; reconnecting to read /info again"
+                    );
+                    force_rediscovery = true;
+                }
                 // T1(b): see `should_reset_backoff` (D8 restored).
                 // A staleness trip is budget-limited like an idle
                 // timeout — both count as venue-quiet trips.
@@ -3012,7 +3038,13 @@ pub fn spawn_hyperliquid(
                     status.ticks_total(),
                     ticks_before,
                     session_ns,
-                    matches!(res, hwl::RunResult::IdleTimeout | hwl::RunResult::Stale),
+                    matches!(
+                        res,
+                        hwl::RunResult::IdleTimeout
+                            | hwl::RunResult::Stale
+                            | hwl::RunResult::RollOverdue
+                            | hwl::RunResult::RollRetry
+                    ),
                 ) {
                     backoff.reset();
                 }
@@ -4904,6 +4936,12 @@ impl Observability {
             let ingress_hl_late_book_touches = reg
                 .register_gauge("engine_ingress_hyperliquid_late_book_touches_total")
                 .map_err(|_| "register engine_ingress_hyperliquid_late_book_touches_total")?;
+            let ingress_hl_roll_overdue = reg
+                .register_gauge("engine_ingress_hyperliquid_roll_overdue_total")
+                .map_err(|_| "register engine_ingress_hyperliquid_roll_overdue_total")?;
+            let ingress_hl_roll_retries = reg
+                .register_gauge("engine_ingress_hyperliquid_roll_retries_total")
+                .map_err(|_| "register engine_ingress_hyperliquid_roll_retries_total")?;
             // HK42: the Binance options connections' own three, out of
             // the venue's (`IngressStatusSet::binance_options`).
             let ingress_bn_opt_seq_regressions = reg
@@ -5183,6 +5221,8 @@ impl Observability {
                 ingress_hl_fast_book_on,
                 ingress_hl_fast_book_fallbacks,
                 ingress_hl_late_book_touches,
+                ingress_hl_roll_overdue,
+                ingress_hl_roll_retries,
                 ingress_bn_opt_seq_regressions,
                 ingress_bn_opt_stale_ticks,
                 ingress_bn_opt_feed_delay,
@@ -5630,6 +5670,10 @@ pub struct EngineCounters {
     pub ingress_hl_fast_book_fallbacks: core_metrics::GaugeId,
     /// FASTBOOK: `engine_ingress_hyperliquid_late_book_touches_total`.
     pub ingress_hl_late_book_touches: core_metrics::GaugeId,
+    /// ROLLWATCH: `engine_ingress_hyperliquid_roll_overdue_total`.
+    pub ingress_hl_roll_overdue: core_metrics::GaugeId,
+    /// ROLLRETRY: `engine_ingress_hyperliquid_roll_retries_total`.
+    pub ingress_hl_roll_retries: core_metrics::GaugeId,
     /// HK42: `engine_ingress_binance_options_seq_regressions_total`.
     pub ingress_bn_opt_seq_regressions: core_metrics::GaugeId,
     /// HK42: `engine_ingress_binance_options_stale_ticks_total`.
@@ -11210,6 +11254,10 @@ where
                         .set(ing.hl_roll.fast_book_fallbacks() as i64);
                     reg.gauge(ids.ingress_hl_late_book_touches)
                         .set(ing.hl_roll.late_book_touches() as i64);
+                    reg.gauge(ids.ingress_hl_roll_overdue)
+                        .set(ing.hl_roll.roll_overdue() as i64);
+                    reg.gauge(ids.ingress_hl_roll_retries)
+                        .set(ing.hl_roll.roll_retries() as i64);
                     reg.gauge(ids.ingress_bn_opt_seq_regressions)
                         .set(ing.binance_options.seq_regressions_total() as i64);
                     reg.gauge(ids.ingress_bn_opt_stale_ticks)

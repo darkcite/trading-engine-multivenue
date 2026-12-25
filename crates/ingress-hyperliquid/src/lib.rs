@@ -1079,6 +1079,117 @@ pub(crate) fn outcome_venue_field(payload: &[u8]) -> Option<&[u8]> {
     Some(&payload[start..end])
 }
 
+/// ROLLPAIR: one step of [`HlOutcomeMetaElems::next`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HlMetaElem {
+    /// The next element of the `data` array: `payload[start..end]`, one
+    /// whole JSON value, borrowed in place (offsets, never a copy).
+    Elem {
+        /// First byte of the element.
+        start: usize,
+        /// One past its last byte.
+        end: usize,
+    },
+    /// The array ended (`]`), or the walk already stopped.
+    End,
+    /// The array cannot be walked past `start`: an element that is no
+    /// complete JSON value (unterminated, nested past
+    /// [`core_parse::SKIP_VALUE_MAX_DEPTH`], empty), or a separator
+    /// other than `,` / `]` after a whole one (reported at the step after
+    /// that element, which was handed out). Every element before `start`
+    /// was handed out; the walk stops here.
+    Malformed {
+        /// Where the bad element (or separator) begins.
+        start: usize,
+    },
+}
+
+/// **ROLLPAIR — a cursor over the elements of an `outcomeMetaUpdates`
+/// push's `data` array.** The venue batches lifecycle elements in one
+/// push (`[{"outcomeCreated":{…ETH…}},{"outcomeCreated":{…BTC…}}]`,
+/// probed 2026-11-16 07:30:03Z; settled pairs likewise), so every
+/// element is its own lifecycle event, in the order the venue sent
+/// them. Each element is a slice of the caller's buffer, handed to the
+/// unchanged per-push parsers ([`parse_outcome_meta`],
+/// [`outcome_meta_description`], [`outcome_meta_venue`]) as if it were
+/// the whole push — they scan by key, and every key they read lives
+/// inside the element.
+///
+/// Zero-alloc and zero-copy: the cursor is two words on the caller's
+/// stack, the payload is passed to every step (no borrow is held
+/// between steps, so the caller may mutate its other state in between),
+/// and each element is found by [`core_parse::skip_json_value`]
+/// (iterative, depth-bounded, string- and escape-aware).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HlOutcomeMetaElems {
+    /// Where the next element (or the closing `]`) is looked for.
+    pos: usize,
+    /// No element read yet: `]` here is the empty array.
+    first: bool,
+    /// The walk ended (`]` seen, or malformed).
+    done: bool,
+    /// The last element handed out was followed by no `,` / `]`: the
+    /// next step reports [`HlMetaElem::Malformed`] at `pos`.
+    broken: bool,
+}
+
+impl HlOutcomeMetaElems {
+    /// The cursor over `payload`'s `"data":[…]`. `None` when the push
+    /// carries no `data` ARRAY (the legacy object shape, an unknown
+    /// shape) — the caller parses the whole payload as one element, as
+    /// before ROLLPAIR.
+    #[inline]
+    #[must_use]
+    pub fn new(payload: &[u8]) -> Option<Self> {
+        let p = find_field(payload, b"\"data\":")?;
+        let p = skip_ws(payload, p);
+        if payload.get(p) != Some(&b'[') {
+            return None;
+        }
+        Some(Self {
+            pos: p + 1,
+            first: true,
+            done: false,
+            broken: false,
+        })
+    }
+
+    /// The next element of the array in `payload` (the SAME buffer the
+    /// cursor was built on).
+    #[inline]
+    pub fn next(&mut self, payload: &[u8]) -> HlMetaElem {
+        if self.done {
+            return HlMetaElem::End;
+        }
+        if self.broken {
+            self.done = true;
+            return HlMetaElem::Malformed { start: self.pos };
+        }
+        let start = skip_ws(payload, self.pos);
+        if self.first && payload.get(start) == Some(&b']') {
+            self.done = true;
+            return HlMetaElem::End;
+        }
+        self.first = false;
+        let Some(end) = core_parse::skip_json_value(payload, start) else {
+            self.done = true;
+            return HlMetaElem::Malformed { start };
+        };
+        let sep = skip_ws(payload, end);
+        match payload.get(sep) {
+            Some(b',') => self.pos = sep + 1,
+            Some(b']') => self.done = true,
+            // The element itself is whole: hand it out, and report the
+            // bad separator (or the missing end) at the next step.
+            _ => {
+                self.pos = sep;
+                self.broken = true;
+            }
+        }
+        HlMetaElem::Elem { start, end }
+    }
+}
+
 /// A `subscriptionResponse` echo of an `unsubscribe` — the venue's
 /// answer to a roll retiring an instance's coins (BIN15 O2). No ack mask
 /// awaits it; the run loop counts it on its own, never as a rejection.
@@ -2077,6 +2188,194 @@ mod tests {
         .is_none());
     }
 
+    // ---- ROLLPAIR: every element of an outcomeMetaUpdates push -----
+
+    /// The venue's own two-element push, verbatim (public probe,
+    /// 2026-11-16 07:30:03.585Z): ETH's successor FIRST, BTC's second —
+    /// the frame that left BTC unbound.
+    pub(crate) const PROBE_0730_CREATED_PAIR: &[u8] = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":37362,"name":"template:binaryPrice","description":"perp:ETH|priceDescription:ETH-USDC perp mark|seconds:60|threshold:1818.2|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}},{"outcomeCreated":{"outcome":37363,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:64747|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}}]}"##;
+    /// The settled pair at 07:45 (probe 07:45:02.629Z; our own raw tap holds
+    /// the same bytes).
+    pub(crate) const PROBE_0745_SETTLED_PAIR: &[u8] = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":37363},{"outcomeSettled":37362}]}"##;
+    /// Our own raw tap at 08:00 the same day.
+    pub(crate) const TAP_0800_SETTLED_PAIR: &[u8] = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":37371},{"outcomeSettled":37372}]}"##;
+
+    /// Every element of `payload`, in order, as `(kind, enc, description,
+    /// venue)`; `Err(n)` when the walk stopped malformed after `n`.
+    #[allow(clippy::type_complexity)]
+    fn walk(payload: &[u8]) -> Result<Vec<(u8, u32, Option<(u32, &[u8])>, Option<&[u8]>)>, usize> {
+        let mut out = Vec::new();
+        let mut c = HlOutcomeMetaElems::new(payload).expect("a data array");
+        loop {
+            match c.next(payload) {
+                HlMetaElem::Elem { start, end } => {
+                    let e = &payload[start..end];
+                    let f = parse_outcome_meta_view(e).expect("each element parses");
+                    out.push((
+                        f.kind,
+                        f.enc,
+                        outcome_meta_description(e),
+                        outcome_meta_venue(e),
+                    ));
+                }
+                HlMetaElem::End => return Ok(out),
+                HlMetaElem::Malformed { .. } => return Err(out.len()),
+            }
+        }
+    }
+
+    #[test]
+    fn outcome_meta_elems_hand_out_every_element_of_the_probe_pair() {
+        let v = walk(PROBE_0730_CREATED_PAIR).unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].0, v[0].1), (OUTCOME_CREATED, 373_620));
+        assert_eq!((v[1].0, v[1].1), (OUTCOME_CREATED, 373_630));
+        let (id0, d0) = v[0].2.unwrap();
+        let (id1, d1) = v[1].2.unwrap();
+        assert_eq!(id0, 37362);
+        assert!(d0.starts_with(b"perp:ETH|"));
+        assert_eq!(id1, 37363);
+        assert!(d1.starts_with(b"perp:BTC|"));
+        assert_eq!(v[0].3, Some(&b"out"[..]));
+        assert_eq!(v[1].3, Some(&b"out"[..]));
+        // The whole push, read the former way, sees only ETH.
+        assert_eq!(
+            outcome_meta_description(PROBE_0730_CREATED_PAIR).unwrap().0,
+            37362
+        );
+
+        for (frame, ids) in [
+            (PROBE_0745_SETTLED_PAIR, [37363u32, 37362]),
+            (TAP_0800_SETTLED_PAIR, [37371, 37372]),
+        ] {
+            let v = walk(frame).unwrap();
+            assert_eq!(v.len(), 2);
+            for k in 0..2 {
+                assert_eq!((v[k].0, v[k].1), (OUTCOME_SETTLED, ids[k] * 10));
+                assert!(v[k].2.is_none() && v[k].3.is_none());
+            }
+        }
+    }
+
+    /// A one-element push decides exactly what it decided before ROLLPAIR:
+    /// the element's slice and the whole push give the same frame,
+    /// description and venue — and both borrowed at the same address.
+    #[test]
+    fn a_one_element_push_reads_the_same_through_its_element() {
+        for p in [OUTCOME_LIVE_CREATED, OUTCOME_LIVE_SETTLED] {
+            let mut c = HlOutcomeMetaElems::new(p).unwrap();
+            let HlMetaElem::Elem { start, end } = c.next(p) else {
+                panic!("one element")
+            };
+            assert_eq!(c.next(p), HlMetaElem::End);
+            assert_eq!(c.next(p), HlMetaElem::End, "End is sticky");
+            let e = &p[start..end];
+            assert_eq!(parse_outcome_meta_view(e), parse_outcome_meta_view(p));
+            assert_eq!(outcome_meta_description(e), outcome_meta_description(p));
+            assert_eq!(outcome_meta_venue(e), outcome_meta_venue(p));
+            if let (Some((_, a)), Some((_, b))) =
+                (outcome_meta_description(e), outcome_meta_description(p))
+            {
+                assert_eq!(a.as_ptr(), b.as_ptr(), "the same bytes, in place");
+            }
+        }
+        // The legacy object shape has no data ARRAY: the caller reads the
+        // whole push as one element, as before.
+        assert!(HlOutcomeMetaElems::new(
+            br##"{"channel":"outcomeMetaUpdates","data":{"kind":"outcomeCreated","coin":"#330"}}"##
+        )
+        .is_none());
+        assert!(HlOutcomeMetaElems::new(OUTCOME).is_some());
+        assert!(HlOutcomeMetaElems::new(b"{\"channel\":\"pong\"}").is_none());
+    }
+
+    #[test]
+    fn outcome_meta_elems_three_and_mixed_in_venue_order() {
+        let three = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":1},{"outcomeCreated":{"outcome":2,"description":"perp:BTC|x:\"]},{\"|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"venue":"out"}} , {"outcomeSettled":3}]}"##;
+        let v = walk(three).unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].0, v[0].1), (OUTCOME_SETTLED, 10));
+        assert_eq!((v[1].0, v[1].1), (OUTCOME_CREATED, 20));
+        assert_eq!((v[2].0, v[2].1), (OUTCOME_SETTLED, 30));
+        // The escaped quote and the brackets inside the description end
+        // nothing: it is read whole.
+        assert_eq!(
+            v[1].2.unwrap().1,
+            &br#"perp:BTC|x:\"]},{\"|time:20261116-0745"#[..]
+        );
+        // Before ROLLPAIR this push was classified CREATED by an element in
+        // the middle and its two settles were lost.
+        assert_eq!(
+            parse_outcome_meta_view(three).unwrap().kind,
+            OUTCOME_CREATED
+        );
+
+        let mixed = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":7,"description":"perp:ETH|time:20261116-0745","venue":"out"}},{"outcomeSettled":6}]}"##;
+        let v = walk(mixed).unwrap();
+        assert_eq!(
+            v.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>(),
+            vec![(OUTCOME_CREATED, 70), (OUTCOME_SETTLED, 60)]
+        );
+    }
+
+    #[test]
+    fn outcome_meta_elems_empty_and_malformed() {
+        // The empty array: no element at all.
+        let empty = br#"{"channel":"outcomeMetaUpdates","data":[ ]}"#;
+        let mut c = HlOutcomeMetaElems::new(empty).unwrap();
+        assert_eq!(c.next(empty), HlMetaElem::End);
+        // A malformed second element: the first is handed out, then the
+        // walk stops for good.
+        for (bad, whole) in [
+            (
+                &br#"{"data":[{"outcomeSettled":5},{"outcomeSettled":"#[..],
+                1usize,
+            ),
+            (br#"{"data":[{"outcomeSettled":5},]}"#, 1),
+            (
+                br#"{"data":[{"outcomeSettled":5} {"outcomeSettled":6}]}"#,
+                1,
+            ),
+            (
+                br#"{"data":[{"outcomeSettled":5},{"outcomeCreated":{"description":"open]}"#,
+                1,
+            ),
+            // The second element is whole; only the array's end is missing.
+            (br#"{"data":[{"outcomeSettled":5},{"outcomeSettled":6}"#, 2),
+        ] {
+            let mut c = HlOutcomeMetaElems::new(bad).unwrap();
+            let mut got = 0usize;
+            let tail = loop {
+                match c.next(bad) {
+                    HlMetaElem::Elem { start, end } => {
+                        if got == 0 {
+                            assert_eq!(&bad[start..end], br#"{"outcomeSettled":5}"#);
+                        }
+                        got += 1;
+                    }
+                    other => break other,
+                }
+            };
+            let what = String::from_utf8_lossy(bad);
+            assert_eq!(got, whole, "{what}");
+            assert!(matches!(tail, HlMetaElem::Malformed { .. }), "{what}");
+            assert_eq!(c.next(bad), HlMetaElem::End, "{what}");
+        }
+        // Nested past the skipper's bound: malformed, never a deep walk.
+        let mut deep = br#"{"data":["#.to_vec();
+        deep.extend(std::iter::repeat_n(
+            b'[',
+            core_parse::SKIP_VALUE_MAX_DEPTH + 1,
+        ));
+        deep.extend(std::iter::repeat_n(
+            b']',
+            core_parse::SKIP_VALUE_MAX_DEPTH + 1,
+        ));
+        deep.extend_from_slice(b"]}");
+        let mut c = HlOutcomeMetaElems::new(&deep).unwrap();
+        assert!(matches!(c.next(&deep), HlMetaElem::Malformed { .. }));
+    }
+
     // ---- parse_sub_response --------------------------------------
 
     #[test]
@@ -2634,6 +2933,68 @@ mod proptests {
             let _ = parse_outcome_meta_view(&buf);
             let _ = parse_sub_response(&buf);
             let _ = is_empty_data_array(&buf);
+            // ROLLPAIR: the element walk — bounded, in-buffer, terminating.
+            if let Some(mut c) = HlOutcomeMetaElems::new(&buf) {
+                let mut k = 0usize;
+                loop {
+                    match c.next(&buf) {
+                        HlMetaElem::Elem { start, end } => {
+                            prop_assert!(start < end && end <= buf.len());
+                            let _ = parse_outcome_meta_view(&buf[start..end]);
+                        }
+                        HlMetaElem::Malformed { start } => prop_assert!(start <= buf.len()),
+                        HlMetaElem::End => break,
+                    }
+                    k += 1;
+                    prop_assert!(k <= buf.len() + 1, "the walk must terminate");
+                }
+            }
+        }
+
+        /// ROLLPAIR: a generated batch of created / settled elements comes
+        /// back whole, in order, each read as if it were its own push —
+        /// and a batch of one reads exactly as the whole push.
+        #[test]
+        fn outcome_meta_batches_come_back_whole_and_in_order(
+            elems in proptest::collection::vec((any::<bool>(), 1u32..400_000_000, 0u32..100_000), 1..8),
+            ws in proptest::sample::select(vec!["", " ", "\n  "]),
+        ) {
+            use std::fmt::Write;
+            let mut buf = String::from(r#"{"channel":"outcomeMetaUpdates","data":["#);
+            for (i, (created, id, thr)) in elems.iter().enumerate() {
+                if i > 0 { buf.push(','); buf.push_str(ws); }
+                if *created {
+                    write!(&mut buf, r#"{{"outcomeCreated":{{"outcome":{id},"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:{thr}|time:20261116-0745","sideSpecs":[{{"name":"template:Yes"}},{{"name":"template:No"}}],"quoteToken":"USDC","venue":"out"}}}}"#).unwrap();
+                } else {
+                    write!(&mut buf, r#"{{"outcomeSettled":{id}}}"#).unwrap();
+                }
+            }
+            buf.push_str(ws);
+            buf.push_str("]}");
+            let p = buf.as_bytes();
+            let mut c = HlOutcomeMetaElems::new(p).unwrap();
+            let mut i = 0usize;
+            loop {
+                match c.next(p) {
+                    HlMetaElem::Elem { start, end } => {
+                        let e = &p[start..end];
+                        let (created, id, _) = elems[i];
+                        let f = parse_outcome_meta_view(e).unwrap();
+                        prop_assert_eq!(f.kind, if created { OUTCOME_CREATED } else { OUTCOME_SETTLED });
+                        prop_assert_eq!(f.enc, id * 10);
+                        prop_assert_eq!(outcome_meta_description(e).map(|d| d.0), created.then_some(id));
+                        if elems.len() == 1 {
+                            prop_assert_eq!(parse_outcome_meta_view(e), parse_outcome_meta_view(p));
+                            prop_assert_eq!(outcome_meta_description(e), outcome_meta_description(p));
+                            prop_assert_eq!(outcome_meta_venue(e), outcome_meta_venue(p));
+                        }
+                        i += 1;
+                    }
+                    HlMetaElem::End => break,
+                    HlMetaElem::Malformed { start } => prop_assert!(false, "malformed at {}", start),
+                }
+            }
+            prop_assert_eq!(i, elems.len());
         }
     }
 }

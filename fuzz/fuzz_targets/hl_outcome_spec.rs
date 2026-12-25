@@ -28,6 +28,11 @@
 //! * `outcome_meta_description` returns a slice that lies INSIDE the
 //!   input buffer — the zero-copy contract.
 //! * `parse_hl_time_ns` accepts only whole minutes.
+//! * ROLLPAIR: the element walk of a push's `data` array
+//!   (`HlOutcomeMetaElems`) terminates within `len + 1` steps, hands out
+//!   only non-empty, in-bounds, ordered, non-overlapping slices, never
+//!   steps past `Malformed`/`End`, and every element obeys the lifecycle
+//!   pair's own invariants as if it were a push.
 
 #![no_main]
 
@@ -69,5 +74,65 @@ fuzz_target!(|data: &[u8]| {
         // And it parses without panicking under the same grammar.
         let s = discovery::parse_outcome_spec(id, desc);
         assert_eq!(s.outcome, id);
+    }
+
+    // ROLLPAIR: every element of the `data` array, as its own push.
+    if let Some(mut c) = ingress_hyperliquid::HlOutcomeMetaElems::new(data) {
+        let mut steps = 0usize;
+        let mut last_end = 0usize;
+        loop {
+            steps += 1;
+            assert!(steps <= data.len() + 1, "the element walk must terminate");
+            match c.next(data) {
+                ingress_hyperliquid::HlMetaElem::Elem { start, end } => {
+                    assert!(
+                        start < end && end <= data.len(),
+                        "an element is a non-empty in-bounds slice"
+                    );
+                    assert!(
+                        start >= last_end,
+                        "elements come in order and never overlap"
+                    );
+                    last_end = end;
+                    let e = &data[start..end];
+                    let mut f: ingress_hyperliquid::HlOutcomeMetaFrame = poison::poisoned();
+                    if !ingress_hyperliquid::parse_outcome_meta(e, &mut f) {
+                        assert_eq!(
+                            f,
+                            poison::poisoned::<ingress_hyperliquid::HlOutcomeMetaFrame>(),
+                            "a failed element parse wrote the frame"
+                        );
+                    }
+                    if let Some((id, desc)) = ingress_hyperliquid::outcome_meta_description(e) {
+                        let base = e.as_ptr() as usize;
+                        let at = desc.as_ptr() as usize;
+                        assert!(at >= base && at + desc.len() <= base + e.len());
+                        assert_eq!(discovery::parse_outcome_spec(id, desc).outcome, id);
+                    }
+                    if let Some(v) = ingress_hyperliquid::outcome_meta_venue(e) {
+                        let base = e.as_ptr() as usize;
+                        let at = v.as_ptr() as usize;
+                        assert!(at >= base && at + v.len() <= base + e.len());
+                    }
+                }
+                ingress_hyperliquid::HlMetaElem::Malformed { start } => {
+                    assert!(start <= data.len());
+                    assert_eq!(
+                        c.next(data),
+                        ingress_hyperliquid::HlMetaElem::End,
+                        "Malformed ends the walk"
+                    );
+                    break;
+                }
+                ingress_hyperliquid::HlMetaElem::End => {
+                    assert_eq!(
+                        c.next(data),
+                        ingress_hyperliquid::HlMetaElem::End,
+                        "End is sticky"
+                    );
+                    break;
+                }
+            }
+        }
     }
 });

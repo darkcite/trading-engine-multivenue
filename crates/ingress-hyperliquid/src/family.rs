@@ -1018,6 +1018,8 @@ pub struct HlRollStatus {
     fast_book_on: ::core::sync::atomic::AtomicU64,
     fast_book_fallbacks: ::core::sync::atomic::AtomicU64,
     late_book_touches: ::core::sync::atomic::AtomicU64,
+    roll_overdue: ::core::sync::atomic::AtomicU64,
+    roll_retries: ::core::sync::atomic::AtomicU64,
 }
 
 impl HlRollStatus {
@@ -1036,6 +1038,8 @@ impl HlRollStatus {
             fast_book_on: AtomicU64::new(0),
             fast_book_fallbacks: AtomicU64::new(0),
             late_book_touches: AtomicU64::new(0),
+            roll_overdue: AtomicU64::new(0),
+            roll_retries: AtomicU64::new(0),
         }
     }
 
@@ -1110,6 +1114,29 @@ impl HlRollStatus {
     #[inline]
     pub fn inc_outcome_bbo_one_sided(&self) {
         self.outcome_bbo_one_sided
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// ROLLRETRY: a session ended to look for a missing successor again.
+    #[inline]
+    pub fn inc_roll_retries(&self) {
+        self.roll_retries
+            .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `engine_ingress_hyperliquid_roll_retries_total`.
+    #[inline]
+    #[must_use]
+    pub fn roll_retries(&self) -> u64 {
+        self.roll_retries
+            .load(::core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// ROLLWATCH: the roll watchdog ended a session — a bound family's
+    /// instance expired past `HL_ROLL_OVERDUE_NS` with no roll.
+    #[inline]
+    pub fn inc_roll_overdue(&self) {
+        self.roll_overdue
             .fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1196,6 +1223,14 @@ impl HlRollStatus {
     #[must_use]
     pub fn trades_empty(&self) -> u64 {
         self.trades_empty
+            .load(::core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// ROLLWATCH: `engine_ingress_hyperliquid_roll_overdue_total`.
+    #[inline]
+    #[must_use]
+    pub fn roll_overdue(&self) -> u64 {
+        self.roll_overdue
             .load(::core::sync::atomic::Ordering::Relaxed)
     }
 }

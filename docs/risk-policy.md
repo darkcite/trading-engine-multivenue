@@ -20022,3 +20022,46 @@ session on the normal book is never cut to retry.
 ### Rollback
 
 Drop the flag and restart. The 30 s budget is compiled in.
+
+## ROLLS — every market of a roll message, a roll watchdog, and a retry (2026-12-25)
+
+Feed only: no member, order, cap or arming rule changes. In effect at the next
+build and restart.
+
+### Why
+
+- Hyperliquid announces outcome markets on `outcomeMetaUpdates` and often puts
+  two in one push (`[created ETH, created BTC]`, 2026-11-16 07:30:03Z; settled
+  pairs at 07:45 and 08:00). The ingress read **the first one only**. The other
+  family stayed on its expired market.
+- Frequent staleness reconnects used to hide it: each one re-reads `/info`.
+  Since FASTBOOK's 30 s budget a session lives for hours, and the family would
+  have waited for its next market, a whole 15 minutes.
+
+### What changed
+
+- **ROLLPAIR.** Every element of a push is decided and applied in the order
+  sent, by the same per-element code as before. A push with one element does
+  exactly what it did. A malformed element is one parse error and ends the walk;
+  the elements before it stand.
+- **ROLLWATCH.** A family whose market expired more than 30 s ago with no
+  successor ends the session (`RunResult::RollOverdue`); the reconnect retires it
+  and re-reads `/info` at once. The slowest roll in the captures took 13.9 s. It
+  fires once per stuck market. A family that never had one is not judged.
+- **ROLLRETRY.** If that read fails, or runs before the venue lists the
+  successor, a session that verifies with a family still waiting ends itself
+  60 s later to look again, at most three times. Never in the last 40 s before
+  another family's expiry.
+
+### What to watch
+
+- `engine_ingress_hyperliquid_roll_overdue_total` and
+  `engine_ingress_hyperliquid_roll_retries_total`: both 0 on a good day.
+- The log: `hl: roll overdue`, `hl: a family still has no successor`.
+- `rolls_total`, `rolls_ignored_unmatched_total` and `msgs_total` count
+  elements, not pushes, so they rise.
+- The capture has one `OutcomeMeta` event per element.
+
+### Rollback
+
+The previous binary. There is no switch.

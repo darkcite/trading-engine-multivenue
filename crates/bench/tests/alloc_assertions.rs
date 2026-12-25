@@ -2680,6 +2680,200 @@ fn hl_family_roll_is_zero_alloc() {
     assert_eq!(bytes, 0, "hl family roll bytes should be zero: saw {bytes}");
 }
 
+/// ROLLPAIR + ROLLWATCH: the venue's BATCHED `outcomeMetaUpdates` pushes —
+/// two created elements per push (the 2026-11-16 07:30 shape) and settled
+/// pairs (07:45, 08:00) — walked element by element, each element a roll
+/// or a settle, then the roll watchdog firing on a family left on an
+/// expired instance: all inside the measured window, 0 B/op.
+#[test]
+fn hl_batched_outcome_meta_and_roll_watchdog_are_zero_alloc() {
+    use ingress_hyperliquid::family::{rolling_sym, HlFamilyTable, HlRollStatus};
+    use ingress_hyperliquid::run_loop as hwl;
+
+    // ---- boot (NOT measured) ----
+    let mut transport = TestTransport::with_capacity(512 * 1024);
+    let mut coins = ingress_hyperliquid::HlCoinTable::new();
+    coins.insert(b"BTC", (4 << 24) | 1).unwrap();
+    coins.insert(b"ETH", (4 << 24) | 2).unwrap();
+    let mut families = HlFamilyTable::new();
+    for (f, key) in [&b"out:BTC:15m"[..], &b"out:ETH:15m"[..]]
+        .iter()
+        .enumerate()
+    {
+        let yes = coins.reserve(rolling_sym(f, 0)).unwrap();
+        let no = coins.reserve(rolling_sym(f, 1)).unwrap();
+        let (kind, und, period) = HlFamilyTable::parse_key(key).unwrap();
+        families
+            .push(
+                kind,
+                und,
+                period,
+                [yes as u8, no as u8],
+                [rolling_sym(f, 0), rolling_sym(f, 1)],
+            )
+            .unwrap();
+    }
+    // 2026-09-12T06:30:00Z, anchored 30 s before it (as above).
+    const EXPIRY_0630_NS: u64 = 1_789_194_600_000_000_000;
+    let mono0 = core_time::now_ns();
+    let wall = core_time::WallAnchor::new(mono0, EXPIRY_0630_NS - 30_000_000_000);
+    let roll_status = std::sync::Arc::new(HlRollStatus::new());
+    let mut driver = hwl::Driver::new(0x0B16u64, coins, u64::MAX / 4, u64::MAX / 4);
+    driver.set_families(families, roll_status.clone(), wall);
+    hwl::note_transport_ready(&mut driver, core_net::Status::Ready);
+
+    let (mut hl_etx, mut herx) =
+        Ring::<core_types::ChannelEvent, { core_types::EVENT_RING_SIZE }>::new().split();
+    let status = core_metrics::IngressStatus::new();
+    let ring: std::sync::Arc<Ring<Tick, { hwl::TICK_RING_CAP }>> = Ring::new();
+    let (mut prod, _cons) = ring.split();
+    let lane = core_types::EVENT_LANE_FUNDING
+        | core_types::event_lane_bit(core_types::ChannelId::InstrumentRoll);
+
+    hwl::drive_one(
+        &mut transport,
+        &mut driver,
+        b"h",
+        b"/",
+        &mut prod,
+        &mut hl_etx,
+        lane,
+        &status,
+        &mut core_types::NullCapture,
+    )
+    .unwrap();
+    let mut scratch = [0u8; 16384];
+    let _ = transport.drain_outgoing(&mut scratch);
+    let key = core_net::sec_websocket_key_from_seed(0x0B16u64);
+    let accept = core_net::expected_accept(&key);
+    let mut resp = [0u8; 256];
+    let mut n = 0;
+    for src in [
+        &b"HTTP/1.1 101 Switching Protocols\r\n"[..],
+        &b"Upgrade: websocket\r\n"[..],
+        &b"Connection: Upgrade\r\n"[..],
+        &b"Sec-WebSocket-Accept: "[..],
+        &accept[..],
+        &b"\r\n\r\n"[..],
+    ] {
+        resp[n..n + src.len()].copy_from_slice(src);
+        n += src.len();
+    }
+    transport.inject_incoming(&resp[..n]);
+    hwl::drive_one(
+        &mut transport,
+        &mut driver,
+        b"h",
+        b"/",
+        &mut prod,
+        &mut hl_etx,
+        lane,
+        &status,
+        &mut core_types::NullCapture,
+    )
+    .unwrap();
+    assert_eq!(driver.state(), hwl::State::Steady);
+    let _ = transport.drain_outgoing(&mut scratch);
+
+    // The sweep's acks (both families dormant at boot: the perps and the
+    // two globals only), then the batched lifecycle pushes.
+    const ACKS: [&[u8]; 10] = [
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"bbo","coin":"BTC"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"BTC"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"activeAssetCtx","coin":"BTC"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"bbo","coin":"ETH"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"l2Book","coin":"ETH"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"ETH"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"activeAssetCtx","coin":"ETH"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"allMids"}}}"#,
+        br#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"outcomeMetaUpdates"}}}"#,
+    ];
+    // ETH's element FIRST, BTC's second — the 07:30 probe's order.
+    const PAIR_0630: &[u8] = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":2647,"name":"template:binaryPrice","description":"perp:ETH|priceDescription:ETH-USDC perp mark|seconds:60|threshold:2400|time:20260912-0630","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}},{"outcomeCreated":{"outcome":2649,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:77177|time:20260912-0630","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}}]}"##;
+    const PAIR_0645: &[u8] = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":2648,"name":"template:binaryPrice","description":"perp:ETH|priceDescription:ETH-USDC perp mark|seconds:60|threshold:2401|time:20260912-0645","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}},{"outcomeCreated":{"outcome":2650,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:77201|time:20260912-0645","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}}]}"##;
+    const SETTLED_0630: &[u8] = br#"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":2649},{"outcomeSettled":2647}]}"#;
+    const SETTLED_0645: &[u8] = br#"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":2650},{"outcomeSettled":2648}]}"#;
+    const CYCLES: usize = 12; // 4 pushes, 8 elements, 4 created rolls a cycle
+
+    fn push_text_frame(stream: &mut Vec<u8>, body: &[u8]) {
+        stream.push(0x81);
+        if body.len() <= 125 {
+            stream.push(body.len() as u8);
+        } else {
+            assert!(body.len() <= u16::MAX as usize);
+            stream.push(126);
+            stream.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        stream.extend_from_slice(body);
+    }
+    let mut stream: Vec<u8> = Vec::with_capacity(128 * 1024);
+    for ack in ACKS {
+        push_text_frame(&mut stream, ack);
+    }
+    for _ in 0..CYCLES {
+        push_text_frame(&mut stream, PAIR_0630);
+        push_text_frame(&mut stream, SETTLED_0630);
+        push_text_frame(&mut stream, PAIR_0645);
+        push_text_frame(&mut stream, SETTLED_0645);
+    }
+    let injected = transport.inject_incoming(&stream);
+    assert_eq!(injected, stream.len(), "transport must hold the script");
+    // The far instant at which the 06:45 instances (bound last) are
+    // overdue: their expiry, 930 s after `mono0`, + the watchdog's delay.
+    let overdue_at = mono0 + 930_000_000_000 + hwl::HL_ROLL_OVERDUE_NS;
+
+    // ---- measurement window ----
+    let g = AllocGuard::new();
+    let mut drives = 0u32;
+    let mut out_scratch = [0u8; 16384];
+    while transport.incoming_len() > 0 {
+        hwl::drive_one(
+            &mut transport,
+            &mut driver,
+            b"h",
+            b"/",
+            &mut prod,
+            &mut hl_etx,
+            lane,
+            &status,
+            &mut core_types::NullCapture,
+        )
+        .unwrap();
+        let _ = transport.drain_outgoing(&mut out_scratch);
+        // The event ring is drained in place (zero-alloc pop).
+        while herx.try_pop_ref().is_some() {}
+        drives += 1;
+        assert!(drives <= 4_096, "scripted stream failed to drain");
+    }
+    // Verification + arming, then the watchdog: not yet, then overdue.
+    let healthy = hwl::session_health(&mut driver, &status, core_time::now_ns());
+    let early = hwl::session_health(&mut driver, &status, overdue_at - 1);
+    let fired = hwl::session_health(&mut driver, &status, overdue_at);
+    let (allocs, bytes, _deallocs) = g.delta();
+
+    assert_eq!(healthy, None);
+    assert!(driver.is_verified());
+    assert_eq!(early, None);
+    assert_eq!(fired, Some(hwl::RunResult::RollOverdue));
+    assert_eq!(roll_status.roll_overdue(), 1);
+    assert_eq!(
+        roll_status.rolls_total(),
+        (CYCLES * 4) as u64,
+        "both elements of every created pair rolled"
+    );
+    assert_eq!(roll_status.rolls_ignored_unmatched(), 0);
+    assert_eq!(status.parse_errors_total(), 0);
+    assert_eq!(
+        allocs, 0,
+        "hl batched meta / watchdog allocated {allocs} times ({bytes} B)"
+    );
+    assert_eq!(
+        bytes, 0,
+        "hl batched meta / watchdog bytes should be zero: saw {bytes}"
+    );
+}
+
 /// BIN15 fills A (O8b, 2026-10-23): a bound family's outcome legs — own
 /// `bbo` pushes with one side, both sides and none, composed into BOTH
 /// legs' touches, and an `l2Book` with an emptied side — through the run

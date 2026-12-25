@@ -139,6 +139,39 @@ pub const MAX_SUBS: usize = CHANNELS_PER_COIN * HL_MAX_COINS + 2;
 /// tolerates a congested venue without masking a dead sub).
 pub const HL_SUB_ACK_BUDGET_NS: u64 = 5_000_000_000;
 
+/// **ROLLWATCH — the roll watchdog's delay.** A bound family whose
+/// instance expired more than this long ago, with no roll replacing it,
+/// ends the session ([`RunResult::RollOverdue`]); the caller's reconnect
+/// path then retires it and re-discovers its successor over `/info` —
+/// the recovery the frequent staleness reconnects gave by accident, made
+/// explicit now that sessions last hours.
+///
+/// 30 s: every in-session 15-minute roll in the captures landed between
+/// 2.7 and 13.9 s after the expiry (the venue creates the successor about
+/// 3.5 s after it), so 30 s is more than twice the slowest one seen and a
+/// roll that is merely slow is never pre-empted. A false fire costs one
+/// reconnect. It is also well under the family's next `outcomeCreated`
+/// (about 903 s after the expiry), which would otherwise be the first
+/// recovery.
+pub const HL_ROLL_OVERDUE_NS: u64 = 30_000_000_000;
+
+/// ROLLRETRY (2026-12-24): how long a session may run with a retired
+/// family still waiting for its successor before it ends to re-read
+/// `/info`. The watchdog above fires once; when that one re-read failed,
+/// or ran before the venue listed the successor, the family used to wait
+/// for its NEXT instance and sat out a whole 15-minute market.
+pub const HL_ROLL_RETRY_NS: u64 = 60_000_000_000;
+
+/// ROLLRETRY: re-reads per stuck roll. A deployer that stopped creating
+/// instances costs three reconnects, never one a minute.
+pub const HL_ROLL_RETRIES_MAX: u8 = 3;
+
+/// ROLLRETRY: no retry starts this close to a bound family's expiry — a
+/// reconnect blanks every book for about a second, and the minute before an
+/// expiry is when those books matter most. The retry moves past the expiry
+/// and its overdue delay.
+pub const HL_ROLL_RETRY_QUIET_NS: u64 = 40_000_000_000;
+
 // ---------------------------------------------------------------
 // Subscription kinds for the core-net SubTable
 // ---------------------------------------------------------------
@@ -221,6 +254,17 @@ pub enum RunResult {
     /// Fatal transport / protocol error (includes venue `error`
     /// frames and a missed ack deadline — fail-fast).
     Error,
+    /// ROLLWATCH: a bound family's instance expired more than
+    /// [`HL_ROLL_OVERDUE_NS`] ago and no roll replaced it — caller
+    /// reconnects, which retires the family and re-discovers its
+    /// successor. Counted on `HlRollStatus::roll_overdue`; the family and
+    /// instance are [`Driver::last_roll_overdue`].
+    RollOverdue,
+    /// ROLLRETRY: a retired family still has no successor
+    /// [`HL_ROLL_RETRY_NS`] into the session — caller reconnects and
+    /// re-reads `/info`, at most [`HL_ROLL_RETRIES_MAX`] times a stuck
+    /// roll.
+    RollRetry,
 }
 
 /// RFC 6455 §7.4.1 status 1005: a Close frame that carried no code.
@@ -300,6 +344,22 @@ pub struct Driver {
     /// `unwatch_expired` sweeps; `u64::MAX` when none is ahead, 0 to
     /// force a sweep (set on every change of the bindings).
     next_expiry_ns: u64,
+    /// ROLLWATCH: MONOTONIC instant at which the earliest bound family
+    /// whose instance has EXPIRED becomes overdue (its expiry +
+    /// [`HL_ROLL_OVERDUE_NS`]); `u64::MAX` when none. Computed by
+    /// `unwatch_expired` with the schedule above, so it is re-derived
+    /// after every roll (a roll sets `next_expiry_ns` to 0).
+    roll_overdue_ns: u64,
+    /// ROLLRETRY: MONOTONIC instant this session ends to look for a
+    /// retired family's successor again; `u64::MAX` when none waits or the
+    /// retries are spent.
+    roll_retry_at_ns: u64,
+    /// ROLLRETRY: retries spent on the current stuck roll. Zeroed when the
+    /// watchdog fires for a new one and when no family waits.
+    roll_retries: u8,
+    /// ROLLWATCH: the last overdue family and the instance it was stuck
+    /// on, `(family, outcome)` — for the caller's one log line.
+    last_overdue: Option<(u8, u32)>,
     /// BIN15 O2: the spec of the roll phase 1 decided on, read by phase
     /// 2 when the dispatch is `Roll` — parked here because inside the
     /// dispatch value it would widen it past the 64 B bound.
@@ -414,6 +474,10 @@ impl Driver {
             steady_since_ns: 0,
             boot_rolls_emitted: false,
             next_expiry_ns: 0,
+            roll_overdue_ns: u64::MAX,
+            roll_retry_at_ns: u64::MAX,
+            roll_retries: 0,
+            last_overdue: None,
             roll_spec: HlOutcomeSpec::empty(0),
             depth: vec![DepthPair::new(DepthTopK::new(0, VenueId::Hyperliquid, 0, 0, [DepthLevel::EMPTY; DEPTH_K], [DepthLevel::EMPTY; DEPTH_K])); HL_MAX_COINS]
                 .into_boxed_slice(),
@@ -596,6 +660,10 @@ impl Driver {
             f += 1;
         }
         self.staleness.disarm();
+        // ROLLWATCH: session-scoped; the next verification's sweep
+        // re-derives it from the surviving bindings.
+        self.roll_overdue_ns = u64::MAX;
+        self.roll_retry_at_ns = u64::MAX;
         self.steady_since_ns = 0;
         self.subscribed = false;
         self.verified = false;
@@ -654,6 +722,9 @@ impl Driver {
             f += 1;
         }
         if retired > 0 {
+            // ROLLRETRY: a newly lost family gets its own retries, even when
+            // another one has spent them.
+            self.roll_retries = 0;
             self.roll_status
                 .set_dormant(self.families.dormant_count() as u64);
         }
@@ -716,6 +787,14 @@ impl Driver {
                 .set_dormant(self.families.dormant_count() as u64);
         }
         bound
+    }
+
+    /// ROLLWATCH: the family and the expired instance the last
+    /// [`RunResult::RollOverdue`] named — `(family index, outcome id)`.
+    #[inline]
+    #[must_use]
+    pub fn last_roll_overdue(&self) -> Option<(usize, u32)> {
+        self.last_overdue.map(|(f, o)| (usize::from(f), o))
     }
 
     /// Families retired at a reconnect and still waiting for a
@@ -1340,6 +1419,7 @@ pub fn session_health(drv: &mut Driver, status: &IngressStatus, now_ns: u64) -> 
             // `arm` watches every named row — an instance that expired
             // before this session verified must drop out again.
             unwatch_expired(drv, now_ns);
+            schedule_roll_retry(drv, now_ns);
         } else if now_ns.saturating_sub(drv.steady_since_ns) > drv.sub_ack_budget_ns {
             // T1(a): name it — `venue_code` = the count of missing acks.
             let missing = (drv.expected & !drv.found).count_ones()
@@ -1366,7 +1446,56 @@ pub fn session_health(drv: &mut Driver, status: &IngressStatus, now_ns: u64) -> 
         }
         return Some(RunResult::Stale);
     }
+    // ROLLWATCH: one compare per iteration; the scan runs only once an
+    // expired, un-rolled instance has passed its delay. After the
+    // staleness check, so a session both would end is still a counted
+    // staleness trip, exactly as before ROLLPAIR (the reconnect retires the
+    // stuck family either way).
+    if now_ns >= drv.roll_overdue_ns {
+        return roll_overdue(drv, now_ns);
+    }
+    // ROLLRETRY: one compare per iteration.
+    if now_ns >= drv.roll_retry_at_ns {
+        return roll_retry(drv, now_ns);
+    }
     None
+}
+
+/// ROLLRETRY: plan this session's look for a missing successor, at the
+/// edge that verified it.
+fn schedule_roll_retry(drv: &mut Driver, now_ns: u64) {
+    if drv.families.awaiting_count() == 0 {
+        drv.roll_retries = 0;
+        drv.roll_retry_at_ns = u64::MAX;
+    } else if drv.roll_retries < HL_ROLL_RETRIES_MAX {
+        drv.roll_retry_at_ns = now_ns.saturating_add(HL_ROLL_RETRY_NS);
+    } else {
+        drv.roll_retry_at_ns = u64::MAX;
+    }
+}
+
+/// ROLLRETRY: the planned instant passed. End the session if a family is
+/// still waiting and no bound family is about to expire; a family that
+/// rolled in the meantime clears the plan.
+///
+/// Cold: reached only once `Driver::roll_retry_at_ns` has passed.
+#[cold]
+#[inline(never)]
+fn roll_retry(drv: &mut Driver, now_ns: u64) -> Option<RunResult> {
+    if drv.families.awaiting_count() == 0 {
+        schedule_roll_retry(drv, now_ns);
+        return None;
+    }
+    // `next_expiry_ns` is ahead of `now_ns` here: the sweep above ran.
+    if drv.next_expiry_ns != u64::MAX
+        && drv.next_expiry_ns.saturating_sub(now_ns) <= HL_ROLL_RETRY_QUIET_NS
+    {
+        drv.roll_retry_at_ns = drv.next_expiry_ns.saturating_add(HL_ROLL_OVERDUE_NS);
+        return None;
+    }
+    drv.roll_retries += 1;
+    drv.roll_status.inc_roll_retries();
+    Some(RunResult::RollRetry)
 }
 
 /// Stop judging the rows of every family instance whose expiry has
@@ -1384,6 +1513,7 @@ pub fn session_health(drv: &mut Driver, status: &IngressStatus, now_ns: u64) -> 
 fn unwatch_expired(drv: &mut Driver, now_ns: u64) {
     let wall_now = drv.wall.wall_of(now_ns);
     let mut next = u64::MAX;
+    let mut overdue = u64::MAX;
     let mut f = 0usize;
     while f < drv.families.len() {
         if let Some(row) = drv.families.get(f) {
@@ -1391,6 +1521,12 @@ fn unwatch_expired(drv: &mut Driver, now_ns: u64) {
                 if row.live.expiry_ns <= wall_now {
                     drv.staleness.unwatch(row.coin_idx[0] as usize);
                     drv.staleness.unwatch(row.coin_idx[1] as usize);
+                    // ROLLWATCH: expired and not yet replaced — its
+                    // watchdog deadline.
+                    let due = overdue_at(drv, row.live.expiry_ns);
+                    if due < overdue {
+                        overdue = due;
+                    }
                 } else {
                     let at = drv.wall.mono_of(row.live.expiry_ns);
                     if at < next {
@@ -1402,6 +1538,55 @@ fn unwatch_expired(drv: &mut Driver, now_ns: u64) {
         f += 1;
     }
     drv.next_expiry_ns = next;
+    drv.roll_overdue_ns = overdue;
+}
+
+/// ROLLWATCH: the MONOTONIC instant an instance expiring at WALL
+/// `expiry_ns` becomes overdue. One definition for the schedule and the
+/// check, so the two cannot disagree.
+#[inline]
+fn overdue_at(drv: &Driver, expiry_ns: u64) -> u64 {
+    drv.wall
+        .mono_of(expiry_ns)
+        .saturating_add(HL_ROLL_OVERDUE_NS)
+}
+
+/// **ROLLWATCH — the roll watchdog.** The first bound family whose
+/// instance expired more than [`HL_ROLL_OVERDUE_NS`] ago with no roll
+/// replacing it ends the session: counted (`roll_overdue`), named
+/// ([`Driver::last_roll_overdue`]) and returned as
+/// [`RunResult::RollOverdue`]. The caller's reconnect then takes the
+/// existing path — `retire_dead_families` (the instance is past its
+/// expiry, so it is dead) and `/info` re-discovery of the successor.
+///
+/// Fires once per stuck instance, never in a loop: the retire leaves the
+/// family with no instance (`live.outcome == 0`), which this never
+/// judges — nor a dormant family, nor one that never had an instance
+/// (SOL 15m while the venue lists none). A roll that came in time moved
+/// the family to an instance whose expiry is ahead, and the sweep that
+/// every roll forces has already taken it off the schedule.
+///
+/// Cold: reached only once `Driver::roll_overdue_ns` has passed.
+#[cold]
+#[inline(never)]
+fn roll_overdue(drv: &mut Driver, now_ns: u64) -> Option<RunResult> {
+    let mut f = 0usize;
+    while f < drv.families.len() {
+        if let Some(row) = drv.families.get(f) {
+            if row.live.outcome != 0 && now_ns >= overdue_at(drv, row.live.expiry_ns) {
+                drv.last_overdue = Some((f as u8, row.live.outcome));
+                drv.roll_status.inc_roll_overdue();
+                // ROLLRETRY: a new stuck roll gets its own retries.
+                drv.roll_retries = 0;
+                return Some(RunResult::RollOverdue);
+            }
+        }
+        f += 1;
+    }
+    // Nothing overdue after all (the schedule is re-derived on every
+    // roll, so this is only reachable through a stale deadline): re-derive.
+    unwatch_expired(drv, now_ns);
+    None
 }
 
 // ---------------------------------------------------------------
@@ -1479,6 +1664,10 @@ enum Dispatch {
     /// The steady state, not an error: the venue publishes every
     /// deployer's markets on one channel.
     RollUnmatched,
+    /// ROLLPAIR: an `outcomeMetaUpdates` push — its `data` elements are
+    /// walked in phase 2, one lifecycle event each
+    /// ([`handle_outcome_meta`]).
+    OutcomeMeta,
 }
 
 // The dispatch value crosses phase 1 → phase 2 by value: pinned
@@ -1576,6 +1765,298 @@ fn drain_ws_frames<C: Capture>(
                 }
             }
         }
+    }
+}
+
+/// **ROLLPAIR — every element of an `outcomeMetaUpdates` push, in the
+/// order the venue sent them.** The venue batches lifecycle elements in
+/// one push (`[created ETH, created BTC]` at 2026-11-16 07:30:03Z;
+/// settled pairs at 07:45 and 08:00). Before ROLLPAIR only the FIRST element
+/// was read, and the frame was classified by whichever kind appeared
+/// anywhere in it: a family whose `outcomeCreated` came second never
+/// rolled on the session, and only the ~12 s staleness reconnects'
+/// re-discovery rescued it (at about T+65 s).
+///
+/// Each element is decided ([`outcome_meta_dispatch`], the former per
+/// push body, unchanged, on the element's slice) and then applied
+/// ([`apply_outcome_meta`]) before the next element is decided, exactly
+/// as if the venue had sent the elements as separate pushes: a roll the
+/// first element performs is visible to the second's match. The payload
+/// is re-borrowed per element by offsets — the rx buffer is not consumed
+/// until the caller has returned, and `perform_roll` writes only `tx`,
+/// the coin and family tables and the counters, never `rx`.
+///
+/// A push with no `data` ARRAY (the legacy object fixture shape) is one
+/// element, the whole payload, as before. An empty array is rejected as
+/// before (one parse error). A malformed element counts one parse error
+/// and stops the walk; every element before it has been applied. The
+/// parse-reject tap gets the WHOLE push once, at its first failure, so a
+/// one-element push taps exactly what it tapped before.
+///
+/// Cold channel (a few pushes per 15 minutes); zero-alloc, zero-copy.
+#[allow(clippy::too_many_arguments)]
+fn handle_outcome_meta<C: Capture>(
+    drv: &mut Driver,
+    frame: core::ops::Range<usize>,
+    event_tx: &mut Producer<ChannelEvent, EVENT_RING_SIZE>,
+    event_mask: u16,
+    status: &IngressStatus,
+    capture: &mut C,
+) -> io::Result<()> {
+    let (f0, f1) = (frame.start, frame.end);
+    let Some(mut elems) = crate::HlOutcomeMetaElems::new(&drv.rx.filled()[f0..f1]) else {
+        let d = outcome_meta_dispatch(drv, f0, f1, capture);
+        let mut tapped = false;
+        return apply_outcome_meta(
+            drv,
+            d,
+            f0,
+            f1,
+            &mut tapped,
+            event_tx,
+            event_mask,
+            status,
+            capture,
+        );
+    };
+    let mut tapped = false;
+    let mut n = 0u32;
+    loop {
+        match elems.next(&drv.rx.filled()[f0..f1]) {
+            crate::HlMetaElem::Elem { start, end } => {
+                n += 1;
+                let d = outcome_meta_dispatch(drv, f0 + start, f0 + end, capture);
+                apply_outcome_meta(
+                    drv,
+                    d,
+                    f0,
+                    f1,
+                    &mut tapped,
+                    event_tx,
+                    event_mask,
+                    status,
+                    capture,
+                )?;
+            }
+            crate::HlMetaElem::End => {
+                if n == 0 {
+                    // `"data":[]` — no lifecycle event at all, rejected as
+                    // before ROLLPAIR.
+                    apply_outcome_meta(
+                        drv,
+                        Dispatch::Nothing,
+                        f0,
+                        f1,
+                        &mut tapped,
+                        event_tx,
+                        event_mask,
+                        status,
+                        capture,
+                    )?;
+                }
+                return Ok(());
+            }
+            crate::HlMetaElem::Malformed { .. } => {
+                return apply_outcome_meta(
+                    drv,
+                    Dispatch::Nothing,
+                    f0,
+                    f1,
+                    &mut tapped,
+                    event_tx,
+                    event_mask,
+                    status,
+                    capture,
+                );
+            }
+        }
+    }
+}
+
+/// Phase 2 of ONE `outcomeMetaUpdates` element — the former arms of
+/// [`handle_data_frame`] for `Nothing` / `Slow` / `RollUnmatched` /
+/// `Roll`, unchanged in what they count. `tapped`: the push was already
+/// handed to the parse-reject tap (once per push).
+#[allow(clippy::too_many_arguments)]
+fn apply_outcome_meta<C: Capture>(
+    drv: &mut Driver,
+    d: Dispatch,
+    f0: usize,
+    f1: usize,
+    tapped: &mut bool,
+    event_tx: &mut Producer<ChannelEvent, EVENT_RING_SIZE>,
+    event_mask: u16,
+    status: &IngressStatus,
+    capture: &mut C,
+) -> io::Result<()> {
+    match d {
+        Dispatch::Roll { family, settled } => {
+            status.add_msgs(1);
+            // Out of the driver (64 B, at the by-value bound):
+            // `perform_roll` takes the whole driver mutably.
+            let spec = drv.roll_spec;
+            perform_roll(
+                drv,
+                family as usize,
+                &spec,
+                settled,
+                event_tx,
+                event_mask,
+                status,
+                capture,
+            )?;
+        }
+        Dispatch::RollUnmatched => {
+            status.add_msgs(1);
+            drv.roll_status.inc_ignored();
+        }
+        Dispatch::Slow => {
+            status.add_msgs(1);
+            status.add_ticks(1);
+        }
+        _ => {
+            status.inc_parse_errors();
+            if !*tapped {
+                *tapped = true;
+                capture.parse_reject(now_ns(), &drv.rx.filled()[f0..f1]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase 1 of ONE `outcomeMetaUpdates` element, `rx[start..end]` (the
+/// whole push for the legacy shape): the capture event and the roll
+/// decision. This is the former body of the `OutcomeMetaUpdates` arm
+/// of [`handle_data_frame`], unchanged, applied to the element's slice —
+/// so a one-element push decides exactly what it decided before. The
+/// spec it parses is parked in `Driver::roll_spec` (disjoint from `rx`)
+/// for [`apply_outcome_meta`]. Returns `Slow`, `Nothing`,
+/// `RollUnmatched` or `Roll`.
+fn outcome_meta_dispatch<C: Capture>(
+    drv: &mut Driver,
+    start: usize,
+    end: usize,
+    capture: &mut C,
+) -> Dispatch {
+    let payload = &drv.rx.filled()[start..end];
+    let mut f = crate::HlOutcomeMetaFrame::ZERO;
+    if parse_outcome_meta(payload, &mut f) {
+        // §6.5 capture: v0 = lifecycle kind byte
+        // (HlOutcomeMetaFrame::kind — OUTCOME_* /
+        // QUESTION_* consts); venue_time_ms from the
+        // optional `time` (0 when absent). sym
+        // resolves only when the update carries a
+        // `#<enc>` coin present in the table.
+        let sym = if f.enc != OUTCOME_ENC_NONE {
+            extract_coin(payload)
+                .and_then(|coin| drv.coins.lookup(coin))
+                .unwrap_or(core_types::SYMBOL_ID_NONE)
+        } else {
+            core_types::SYMBOL_ID_NONE
+        };
+        capture.event(&ChannelEvent::new(
+            now_ns(),
+            VenueId::Hyperliquid,
+            ChannelId::OutcomeMeta,
+            sym,
+            0,
+            f.ts_ns / 1_000_000,
+            f.kind as i64,
+            0,
+        ));
+        // BIN15 O2: the lifecycle push is also the
+        // ROLL signal. Decide here, under the rx
+        // borrow — `outcome_meta_description` returns
+        // a slice INTO this payload, so the grammar
+        // must be parsed before the borrow ends. The
+        // resulting `HlOutcomeSpec` is `Copy` and
+        // carries no borrow into phase 2.
+        if drv.families.is_empty() {
+            Dispatch::Slow
+        } else {
+            match f.kind {
+                OUTCOME_CREATED => {
+                    match outcome_meta_description(payload) {
+                        Some((id, desc)) => {
+                            // Parsed straight into the
+                            // roll slot phase 2 reads.
+                            drv.roll_spec = parse_outcome_spec(id, desc);
+                            // A-S7-47: its deployer's venue,
+                            // borrowed like the description.
+                            drv.roll_spec.set_venue(crate::outcome_venue_field(payload));
+                            // WALL, not monotonic: the
+                            // expiry in the
+                            // description is an epoch
+                            // instant.
+                            let now = drv.wall.wall_of(now_ns());
+                            match drv.families.match_spec(&drv.roll_spec, now) {
+                                Some(fam) => {
+                                    let (live, live_expiry) = drv
+                                        .families
+                                        .get(fam)
+                                        .map_or((0, 0), |r| (r.live.outcome, r.live.expiry_ns));
+                                    if live != 0
+                                        && live != drv.roll_spec.outcome
+                                        && live_expiry == drv.roll_spec.expiry_ns
+                                    {
+                                        // A-S7-47 (risk review
+                                        // r1): a sibling expiring
+                                        // with the live instance is
+                                        // no successor — the tie
+                                        // rule of boot and
+                                        // rediscovery, counted
+                                        // unmatched.
+                                        Dispatch::RollUnmatched
+                                    } else if live == drv.roll_spec.outcome {
+                                        // Already held: a repeat
+                                        // changes nothing. The
+                                        // venue pushes a roll
+                                        // once and replays none
+                                        // on subscribe (probed
+                                        // 2026-09-26), but an
+                                        // instance adopted from
+                                        // an `/info` snapshot
+                                        // (boot, or a reconnect's
+                                        // re-discovery) can see
+                                        // its own push after.
+                                        Dispatch::Slow
+                                    } else {
+                                        Dispatch::Roll {
+                                            family: fam as u8,
+                                            settled: false,
+                                        }
+                                    }
+                                }
+                                None => Dispatch::RollUnmatched,
+                            }
+                        }
+                        None => Dispatch::RollUnmatched,
+                    }
+                }
+                OUTCOME_SETTLED if f.enc != OUTCOME_ENC_NONE => {
+                    // `enc` is `10 * id`, so the id is
+                    // recoverable without re-parsing.
+                    let id = f.enc / 10;
+                    match drv.families.index_of_outcome(id) {
+                        Some(fam) => {
+                            drv.roll_spec = drv
+                                .families
+                                .get(fam)
+                                .map_or(HlOutcomeSpec::empty(id), |r| r.live);
+                            Dispatch::Roll {
+                                family: fam as u8,
+                                settled: true,
+                            }
+                        }
+                        None => Dispatch::Slow,
+                    }
+                }
+                _ => Dispatch::Slow,
+            }
+        }
+    } else {
+        Dispatch::Nothing
     }
 }
 
@@ -1790,127 +2271,10 @@ fn handle_data_frame<C: Capture>(
                     }
                     None => Dispatch::Nothing,
                 },
-                HlChannel::OutcomeMetaUpdates => {
-                    let mut f = crate::HlOutcomeMetaFrame::ZERO;
-                    if parse_outcome_meta(payload, &mut f) {
-                        // §6.5 capture: v0 = lifecycle kind byte
-                        // (HlOutcomeMetaFrame::kind — OUTCOME_* /
-                        // QUESTION_* consts); venue_time_ms from the
-                        // optional `time` (0 when absent). sym
-                        // resolves only when the update carries a
-                        // `#<enc>` coin present in the table.
-                        let sym = if f.enc != OUTCOME_ENC_NONE {
-                            extract_coin(payload)
-                                .and_then(|coin| drv.coins.lookup(coin))
-                                .unwrap_or(core_types::SYMBOL_ID_NONE)
-                        } else {
-                            core_types::SYMBOL_ID_NONE
-                        };
-                        capture.event(&ChannelEvent::new(
-                            now_ns(),
-                            VenueId::Hyperliquid,
-                            ChannelId::OutcomeMeta,
-                            sym,
-                            0,
-                            f.ts_ns / 1_000_000,
-                            f.kind as i64,
-                            0,
-                        ));
-                        // BIN15 O2: the lifecycle push is also the
-                        // ROLL signal. Decide here, under the rx
-                        // borrow — `outcome_meta_description` returns
-                        // a slice INTO this payload, so the grammar
-                        // must be parsed before the borrow ends. The
-                        // resulting `HlOutcomeSpec` is `Copy` and
-                        // carries no borrow into phase 2.
-                        if drv.families.is_empty() {
-                            Dispatch::Slow
-                        } else {
-                            match f.kind {
-                                OUTCOME_CREATED => {
-                                    match outcome_meta_description(payload) {
-                                        Some((id, desc)) => {
-                                            // Parsed straight into the
-                                            // roll slot phase 2 reads.
-                                            drv.roll_spec = parse_outcome_spec(id, desc);
-                                            // A-S7-47: its deployer's venue,
-                                            // borrowed like the description.
-                                            drv.roll_spec
-                                                .set_venue(crate::outcome_venue_field(payload));
-                                            // WALL, not monotonic: the
-                                            // expiry in the
-                                            // description is an epoch
-                                            // instant.
-                                            let now = drv.wall.wall_of(now_ns());
-                                            match drv.families.match_spec(&drv.roll_spec, now) {
-                                                Some(fam) => {
-                                                    let (live, live_expiry) =
-                                                        drv.families.get(fam).map_or((0, 0), |r| {
-                                                            (r.live.outcome, r.live.expiry_ns)
-                                                        });
-                                                    if live != 0
-                                                        && live != drv.roll_spec.outcome
-                                                        && live_expiry == drv.roll_spec.expiry_ns
-                                                    {
-                                                        // A-S7-47 (risk review
-                                                        // r1): a sibling expiring
-                                                        // with the live instance is
-                                                        // no successor — the tie
-                                                        // rule of boot and
-                                                        // rediscovery, counted
-                                                        // unmatched.
-                                                        Dispatch::RollUnmatched
-                                                    } else if live == drv.roll_spec.outcome {
-                                                        // Already held: a repeat
-                                                        // changes nothing. The
-                                                        // venue pushes a roll
-                                                        // once and replays none
-                                                        // on subscribe (probed
-                                                        // 2026-09-26), but an
-                                                        // instance adopted from
-                                                        // an `/info` snapshot
-                                                        // (boot, or a reconnect's
-                                                        // re-discovery) can see
-                                                        // its own push after.
-                                                        Dispatch::Slow
-                                                    } else {
-                                                        Dispatch::Roll {
-                                                            family: fam as u8,
-                                                            settled: false,
-                                                        }
-                                                    }
-                                                }
-                                                None => Dispatch::RollUnmatched,
-                                            }
-                                        }
-                                        None => Dispatch::RollUnmatched,
-                                    }
-                                }
-                                OUTCOME_SETTLED if f.enc != OUTCOME_ENC_NONE => {
-                                    // `enc` is `10 * id`, so the id is
-                                    // recoverable without re-parsing.
-                                    let id = f.enc / 10;
-                                    match drv.families.index_of_outcome(id) {
-                                        Some(fam) => {
-                                            drv.roll_spec = drv
-                                                .families
-                                                .get(fam)
-                                                .map_or(HlOutcomeSpec::empty(id), |r| r.live);
-                                            Dispatch::Roll {
-                                                family: fam as u8,
-                                                settled: true,
-                                            }
-                                        }
-                                        None => Dispatch::Slow,
-                                    }
-                                }
-                                _ => Dispatch::Slow,
-                            }
-                        }
-                    } else {
-                        Dispatch::Nothing
-                    }
-                },
+                // ROLLPAIR: one push may carry several lifecycle
+                // elements — walked in phase 2, element by element
+                // ([`handle_outcome_meta`]); nothing is parsed here.
+                HlChannel::OutcomeMetaUpdates => Dispatch::OutcomeMeta,
                 _ => {
                     match extract_coin(payload).and_then(|coin| {
                         drv.coins
@@ -2369,25 +2733,11 @@ fn handle_data_frame<C: Capture>(
                 }
             }
         }
-        Dispatch::RollUnmatched => {
-            status.add_msgs(1);
-            drv.roll_status.inc_ignored();
+        Dispatch::RollUnmatched | Dispatch::Roll { .. } => {
+            debug_assert!(false, "roll dispatches are decided per element");
         }
-        Dispatch::Roll { family, settled } => {
-            status.add_msgs(1);
-            // Out of the driver (64 B, at the by-value bound):
-            // `perform_roll` takes the whole driver mutably.
-            let spec = drv.roll_spec;
-            perform_roll(
-                drv,
-                family as usize,
-                &spec,
-                settled,
-                event_tx,
-                event_mask,
-                status,
-                capture,
-            )?;
+        Dispatch::OutcomeMeta => {
+            handle_outcome_meta(drv, reject_range, event_tx, event_mask, status, capture)?;
         }
         Dispatch::VenueError => {
             // Fail-fast doctrine: a venue error frame means our
@@ -5038,8 +5388,9 @@ mod tests {
     #[test]
     fn staleness_stops_judging_an_instance_at_its_expiry() {
         let t0 = now_ns();
-        // 2649's expiry falls 1 µs after `t0`.
-        let mut d = family_driver(WallAnchor::new(t0, spec_2649().expiry_ns - 1_000));
+        // 2649's expiry falls 2 s after `t0`, so its silence passes the
+        // staleness budget before the roll watchdog (as long) is due.
+        let mut d = family_driver(WallAnchor::new(t0, spec_2649().expiry_ns - 2_000_000_000));
         d.set_state(State::Steady);
         d.subscribed = true;
         let (e, g) = expected_mask(&d.coins);
@@ -5071,6 +5422,91 @@ mod tests {
             session_health(&mut d, &status, fresh + b + 500_000_000),
             Some(RunResult::Stale)
         );
+    }
+
+    /// ROLLRETRY: the first re-read failed — the session looks again after
+    /// 60 s, three times at most, and a found successor ends it.
+    #[test]
+    fn a_failed_re_read_is_retried_three_times_and_a_success_clears_it() {
+        let t0 = now_ns();
+        let status = IngressStatus::new();
+        let (mut etx, _erx) = event_ring_pair();
+        let mask = core_types::event_lane_bit(ChannelId::InstrumentRoll);
+        let exp = t0 + 1_000_000_000;
+        let at = exp + HL_ROLL_OVERDUE_NS;
+        for found_at in [None, Some(1u8), Some(3)] {
+            let mut d = out15_driver(t0, T_1116_0730 - 1_000_000_000);
+            feed_fresh_perps(&mut d, at);
+            assert_eq!(session_health(&mut d, &status, at), Some(RunResult::RollOverdue));
+            d.wall = WallAnchor::new(now_ns(), T_1116_0730 + 32_000_000_000);
+            assert_eq!(d.reset_for_reconnect(9), 2);
+            // The forced `/info` read failed: nothing bound.
+            let mut t = at + 2_000_000_000;
+            let mut fired = 0u8;
+            loop {
+                verify_at(&mut d, t);
+                if d.families_awaiting() == 0 {
+                    assert_eq!((d.roll_retry_at_ns, d.roll_retries), (u64::MAX, 0));
+                    assert_eq!(Some(fired), found_at);
+                    break;
+                }
+                if fired == HL_ROLL_RETRIES_MAX {
+                    assert_eq!(d.roll_retry_at_ns, u64::MAX, "spent");
+                    assert_eq!(found_at, None);
+                    break;
+                }
+                feed_fresh_perps(&mut d, t + HL_ROLL_RETRY_NS);
+                assert_eq!(session_health(&mut d, &status, t + HL_ROLL_RETRY_NS - 1), None);
+                assert_eq!(
+                    session_health(&mut d, &status, t + HL_ROLL_RETRY_NS),
+                    Some(RunResult::RollRetry)
+                );
+                fired += 1;
+                let _ = d.reset_for_reconnect(9);
+                if found_at == Some(fired) {
+                    let specs = [out15(37363, "BTC", "0745"), out15(37362, "ETH", "0745")];
+                    assert_eq!(d.rebind_dormant(&specs, &mut etx, mask, &status, &mut NullCapture), 2);
+                }
+                t += HL_ROLL_RETRY_NS + 2_000_000_000;
+            }
+        }
+    }
+
+    /// ROLLRETRY: one family that spent the retries never costs the next one
+    /// its own.
+    #[test]
+    fn a_newly_lost_family_gets_its_own_retries() {
+        let mut d = out15_driver(now_ns(), T_1116_0730 - 1_000_000_000);
+        d.roll_retries = HL_ROLL_RETRIES_MAX;
+        assert_eq!(d.reset_for_reconnect(9), 0);
+        assert_eq!(d.roll_retries, HL_ROLL_RETRIES_MAX, "nothing new was lost");
+        d.wall = WallAnchor::new(now_ns(), T_1116_0730 + 32_000_000_000);
+        assert_eq!(d.reset_for_reconnect(9), 2);
+        let t = now_ns();
+        verify_at(&mut d, t);
+        assert_eq!(d.roll_retry_at_ns, t + HL_ROLL_RETRY_NS);
+    }
+
+    /// ROLLRETRY: no reconnect in the last 40 s of another family's market.
+    #[test]
+    fn a_retry_waits_out_a_bound_family_that_is_about_to_expire() {
+        let status = IngressStatus::new();
+        let mut d = out15_driver(now_ns(), T_1116_0730 - 1_000_000_000);
+        d.wall = WallAnchor::new(now_ns(), T_1116_0730 + 32_000_000_000);
+        assert_eq!(d.reset_for_reconnect(9), 2);
+        let t = now_ns();
+        verify_at(&mut d, t);
+        let due = t + HL_ROLL_RETRY_NS;
+        let expiry = due + HL_ROLL_RETRY_QUIET_NS;
+        d.next_expiry_ns = expiry;
+        feed_fresh_perps(&mut d, due);
+        assert_eq!(session_health(&mut d, &status, due), None, "inside the quiet zone");
+        assert_eq!(d.roll_retry_at_ns, expiry + HL_ROLL_OVERDUE_NS);
+        assert_eq!(d.roll_retries, 0, "a postponed retry is not spent");
+        // One nanosecond more room and it goes ahead.
+        d.roll_retry_at_ns = due;
+        d.next_expiry_ns = expiry + 1;
+        assert_eq!(session_health(&mut d, &status, due), Some(RunResult::RollRetry));
     }
 
     /// The re-discovery half: an awaiting family adopts the instance
@@ -5532,5 +5968,459 @@ mod tests {
         // Both sides empty: nothing to say.
         let t = r.feed(r##"{"channel":"l2Book","data":{"coin":"#26491","time":1792068605361,"levels":[[],[]]}}"##);
         assert!(t.is_empty());
+    }
+
+    // -----------------------------------------------------------
+    // ROLLPAIR — every element of an outcomeMetaUpdates push
+    // ROLLWATCH — the roll watchdog
+    // -----------------------------------------------------------
+
+    /// 2026-11-16T07:30:00Z, the expiry of the probe's predecessors.
+    const T_1116_0730: u64 = 1_794_814_200_000_000_000;
+
+    fn out15(id: u32, und: &str, hhmm: &str) -> HlOutcomeSpec {
+        let d = format!(
+            "perp:{und}|priceDescription:{und}-USDC perp mark|seconds:60|threshold:100|time:20261116-{hhmm}"
+        );
+        let mut s = parse_outcome_spec(id, d.as_bytes());
+        s.set_venue(Some(crate::family::OUT_VENUE));
+        s
+    }
+
+    /// A usual shape: BTC/ETH perps (rows 0-1), `out:BTC:15m`
+    /// (rows 2-3) bound to 37354, `out:ETH:15m` (rows 4-5) bound to 37353
+    /// — both expiring 07:30 — and `out:SOL:15m` (rows 6-7) with NO
+    /// instance (the venue lists none). Steady and verified at mono `t0`,
+    /// where the wall reads `wall_at_t0`.
+    fn out15_driver(t0: u64, wall_at_t0: u64) -> Driver {
+        use crate::family::{rolling_sym, HlFamilyKind};
+        let mut coins = HlCoinTable::new();
+        coins.insert(b"BTC", SYM_BTC).unwrap();
+        coins.insert(b"ETH", (4 << 24) | 3).unwrap();
+        let mut fams = HlFamilyTable::new();
+        for (f, und) in [b"BTC", b"ETH", b"SOL"].iter().enumerate() {
+            let r = 2 + 2 * f as u8;
+            fams.push(
+                HlFamilyKind::Out15m,
+                &und[..],
+                900,
+                [r, r + 1],
+                [rolling_sym(f, 0), rolling_sym(f, 1)],
+            )
+            .unwrap();
+            coins.reserve(rolling_sym(f, 0)).unwrap();
+            coins.reserve(rolling_sym(f, 1)).unwrap();
+        }
+        fams.bind(0, &out15(37354, "BTC", "0730"), &mut coins)
+            .unwrap();
+        fams.bind(1, &out15(37353, "ETH", "0730"), &mut coins)
+            .unwrap();
+        let mut d = Driver::new(
+            7,
+            coins,
+            crate::HL_STALENESS_BUDGET_NS,
+            HL_SUB_ACK_BUDGET_NS,
+        );
+        d.set_families(
+            fams,
+            Arc::new(HlRollStatus::new()),
+            WallAnchor::new(t0, wall_at_t0),
+        );
+        verify_at(&mut d, t0);
+        d
+    }
+
+    fn verify_at(d: &mut Driver, t: u64) {
+        d.set_state(State::Steady);
+        d.subscribed = true;
+        let (e, g) = expected_mask(&d.coins);
+        d.expected = e;
+        d.expected_global = g;
+        d.found = e;
+        d.found_global = g;
+        d.steady_since_ns = t;
+        assert_eq!(session_health(d, &IngressStatus::new(), t), None);
+        assert!(d.is_verified());
+    }
+
+    /// Feed one push through the real drive path; the roll events are
+    /// recorded by the capture and ride the event ring.
+    fn feed_meta(d: &mut Driver, status: &IngressStatus, cap: &mut EventRecCap, body: &[u8]) {
+        let mut t = TestTransport::with_capacity(64 * 1024);
+        let (mut prod, _cons) = ring_pair();
+        let (mut etx, _erx) = event_ring_pair();
+        inject_text(&mut t, body);
+        super::drive_one(
+            &mut t,
+            d,
+            b"h",
+            b"/",
+            &mut prod,
+            &mut etx,
+            core_types::event_lane_bit(ChannelId::InstrumentRoll),
+            status,
+            cap,
+        )
+        .unwrap();
+    }
+
+    fn rolls_of(cap: &EventRecCap) -> Vec<(u32, bool)> {
+        cap.events
+            .iter()
+            .filter(|e| e.channel == ChannelId::InstrumentRoll as u8)
+            .map(|e| {
+                let (id, _, _, settled) = core_types::unpack_roll_seq(e.venue_seq);
+                (id, settled)
+            })
+            .collect()
+    }
+
+    /// The defect F1, on the venue's own bytes: at 07:30:03.585Z one push
+    /// carried ETH's successor first and BTC's second. Both families roll
+    /// on the session, ETH first, and nothing is counted unmatched or
+    /// rejected. (Before ROLLPAIR: ETH rolled, BTC stayed on its expired
+    /// instance until a reconnect re-discovered it.)
+    #[test]
+    fn a_two_element_created_push_rolls_both_families_in_venue_order() {
+        let t0 = now_ns();
+        let mut d = out15_driver(t0, T_1116_0730 + 3_585_000_000);
+        let status = IngressStatus::new();
+        let mut cap = EventRecCap::default();
+        feed_meta(
+            &mut d,
+            &status,
+            &mut cap,
+            crate::tests::PROBE_0730_CREATED_PAIR,
+        );
+        assert_eq!(
+            d.families().get(0).unwrap().live.outcome,
+            37363,
+            "BTC rolled"
+        );
+        assert_eq!(
+            d.families().get(1).unwrap().live.outcome,
+            37362,
+            "ETH rolled"
+        );
+        assert_eq!(
+            d.families().get(2).unwrap().live.outcome,
+            0,
+            "SOL untouched"
+        );
+        assert_eq!(d.roll_status.rolls_total(), 2);
+        assert_eq!(d.roll_status.rolls_ignored_unmatched(), 0);
+        assert_eq!(status.parse_errors_total(), 0);
+        assert_eq!(rolls_of(&cap), vec![(37362, false), (37363, false)]);
+        let meta: Vec<i64> = cap
+            .events
+            .iter()
+            .filter(|e| e.channel == ChannelId::OutcomeMeta as u8)
+            .map(|e| e.v0)
+            .collect();
+        assert_eq!(
+            meta,
+            vec![OUTCOME_CREATED as i64; 2],
+            "one capture row per element"
+        );
+        // Both successors' coins are subscribed on the wire.
+        assert!(d.coins.lookup(b"#373620").is_some() && d.coins.lookup(b"#373630").is_some());
+        // And the watchdog has nothing to say about either afterwards.
+        let later = t0 + HL_ROLL_OVERDUE_NS + 10_000_000_000;
+        feed_fresh_perps(&mut d, later);
+        assert_eq!(session_health(&mut d, &status, later), None);
+        assert_eq!(d.roll_status.roll_overdue(), 0);
+    }
+
+    /// The settled pairs the probe and the raw tap saw (07:45, 08:00):
+    /// both instances are flagged settled, in venue order; and a mixed
+    /// push applies its settle and its create each to its own family.
+    #[test]
+    fn settled_pairs_and_mixed_pushes_apply_every_element() {
+        let t0 = now_ns();
+        let mut d = out15_driver(t0, T_1116_0730 + 3_000_000_000);
+        let status = IngressStatus::new();
+        let mut cap = EventRecCap::default();
+        feed_meta(
+            &mut d,
+            &status,
+            &mut cap,
+            crate::tests::PROBE_0730_CREATED_PAIR,
+        );
+        feed_meta(
+            &mut d,
+            &status,
+            &mut cap,
+            crate::tests::PROBE_0745_SETTLED_PAIR,
+        );
+        assert!(d.families().get(0).unwrap().settled && d.families().get(1).unwrap().settled);
+        assert_eq!(
+            rolls_of(&cap)[2..],
+            [(37363, true), (37362, true)],
+            "both settles, BTC first as sent"
+        );
+
+        // Mixed: BTC's settle (37354) and ETH's successor in one push.
+        let mut d = out15_driver(t0, T_1116_0730 + 3_000_000_000);
+        let mut cap = EventRecCap::default();
+        let mixed = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeSettled":37354},{"outcomeCreated":{"outcome":37362,"name":"template:binaryPrice","description":"perp:ETH|priceDescription:ETH-USDC perp mark|seconds:60|threshold:1818.2|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}}]}"##;
+        feed_meta(&mut d, &status, &mut cap, mixed);
+        assert!(d.families().get(0).unwrap().settled, "BTC's settle applied");
+        assert_eq!(d.families().get(0).unwrap().live.outcome, 37354);
+        assert_eq!(
+            d.families().get(1).unwrap().live.outcome,
+            37362,
+            "ETH rolled"
+        );
+        assert_eq!(rolls_of(&cap), vec![(37354, true), (37362, false)]);
+        assert_eq!(status.parse_errors_total(), 0);
+    }
+
+    /// Three elements — another deployer's, then BTC's, then ETH's — each
+    /// decided on the table the previous one left: the stranger is counted
+    /// unmatched, both families roll.
+    #[test]
+    fn a_three_element_push_counts_the_stranger_and_rolls_the_rest() {
+        let t0 = now_ns();
+        let mut d = out15_driver(t0, T_1116_0730 + 3_500_000_000);
+        let status = IngressStatus::new();
+        let mut cap = EventRecCap::default();
+        let three = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":37359,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:the Hyperliquid BTC perp trade, 1-minute candle|seconds:180|threshold:64700|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"fox"}},{"outcomeCreated":{"outcome":37363,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:64747|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}},{"outcomeCreated":{"outcome":37362,"name":"template:binaryPrice","description":"perp:ETH|priceDescription:ETH-USDC perp mark|seconds:60|threshold:1818.2|time:20261116-0745","sideSpecs":[{"name":"template:Yes"},{"name":"template:No"}],"quoteToken":"USDC","venue":"out","deployerFeeScale":"1.0"}}]}"##;
+        feed_meta(&mut d, &status, &mut cap, three);
+        assert_eq!(
+            d.roll_status.rolls_ignored_unmatched(),
+            1,
+            "the `fox` 1-minute market"
+        );
+        assert_eq!(rolls_of(&cap), vec![(37363, false), (37362, false)]);
+        assert_eq!(status.msgs_total(), 3, "one message per element");
+        // A repeat of the same push changes nothing: both already held.
+        feed_meta(&mut d, &status, &mut cap, three);
+        assert_eq!(d.roll_status.rolls_total(), 2);
+        assert_eq!(d.roll_status.rolls_ignored_unmatched(), 2);
+    }
+
+    /// A malformed element fails as this parser always failed — one parse
+    /// error, the push handed to the reject tap once — without losing the
+    /// elements before it. The empty array is rejected as before.
+    #[test]
+    fn a_malformed_element_keeps_the_elements_before_it() {
+        #[derive(Default)]
+        struct RejCap {
+            rej: Vec<Vec<u8>>,
+            ev: EventRecCap,
+        }
+        impl core_types::Capture for RejCap {
+            fn event(&mut self, e: &ChannelEvent) {
+                self.ev.events.push(*e);
+            }
+            fn parse_reject(&mut self, _ts: u64, p: &[u8]) {
+                self.rej.push(p.to_vec());
+            }
+        }
+        let t0 = now_ns();
+        let mut d = out15_driver(t0, T_1116_0730 + 3_500_000_000);
+        let status = IngressStatus::new();
+        let mut cap = RejCap::default();
+        let bad = br##"{"channel":"outcomeMetaUpdates","data":[{"outcomeCreated":{"outcome":37363,"name":"template:binaryPrice","description":"perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:64747|time:20261116-0745","venue":"out"}},{"bogus":1},{"outcomeSettled":"##;
+        let mut t = TestTransport::with_capacity(64 * 1024);
+        let (mut prod, _cons) = ring_pair();
+        let (mut etx, _erx) = event_ring_pair();
+        inject_text(&mut t, bad);
+        super::drive_one(
+            &mut t, &mut d, b"h", b"/", &mut prod, &mut etx, 0, &status, &mut cap,
+        )
+        .unwrap();
+        assert_eq!(
+            d.families().get(0).unwrap().live.outcome,
+            37363,
+            "the first element rolled"
+        );
+        // `{"bogus":1}` is no lifecycle kind; the third never terminates.
+        assert_eq!(status.parse_errors_total(), 2);
+        assert_eq!(cap.rej, vec![bad.to_vec()], "the whole push, tapped once");
+
+        let empty = br#"{"channel":"outcomeMetaUpdates","data":[]}"#;
+        let status = IngressStatus::new();
+        inject_text(&mut t, empty);
+        super::drive_one(
+            &mut t, &mut d, b"h", b"/", &mut prod, &mut etx, 0, &status, &mut cap,
+        )
+        .unwrap();
+        assert_eq!(status.parse_errors_total(), 1);
+        assert_eq!(cap.rej.last().unwrap(), &empty.to_vec());
+    }
+
+    /// Fresh `l2Book` for every row the monitor still judges, so only
+    /// the watchdog can end the session.
+    fn feed_fresh_perps(d: &mut Driver, at: u64) {
+        let mut row = 0usize;
+        while row < d.coins.len() {
+            d.staleness.on_l2book(row, at, at);
+            row += 1;
+        }
+    }
+
+    /// ROLLWATCH: no roll came — the session ends `HL_ROLL_OVERDUE_NS`
+    /// after the expiry, not a nanosecond before, counted once and
+    /// naming the family and its stuck instance.
+    #[test]
+    fn the_roll_watchdog_fires_after_its_delay_when_no_roll_came() {
+        let t0 = now_ns();
+        // The expiry (07:30:00Z) falls 1 s after `t0`.
+        let mut d = out15_driver(t0, T_1116_0730 - 1_000_000_000);
+        let status = IngressStatus::new();
+        let exp = t0 + 1_000_000_000;
+        let before = exp + HL_ROLL_OVERDUE_NS - 1;
+        feed_fresh_perps(&mut d, before - 1_000_000_000);
+        assert_eq!(session_health(&mut d, &status, before), None);
+        assert_eq!(d.roll_status.roll_overdue(), 0);
+        let at = exp + HL_ROLL_OVERDUE_NS;
+        assert_eq!(
+            session_health(&mut d, &status, at),
+            Some(RunResult::RollOverdue)
+        );
+        assert_eq!(d.roll_status.roll_overdue(), 1);
+        assert_eq!(
+            d.last_roll_overdue(),
+            Some((0, 37354)),
+            "BTC, its first row"
+        );
+        assert_eq!(status.gaps_total(), 0, "not a staleness trip");
+    }
+
+    /// ROLLWATCH: both rolls came in time (T+3.5 s) — the watchdog never
+    /// fires, however long the session lives; the same with the roll
+    /// arriving at T+29 s.
+    #[test]
+    fn the_roll_watchdog_does_not_fire_when_the_roll_came() {
+        for roll_after_s in [3u64, 29] {
+            let t0 = now_ns();
+            let mut d = out15_driver(t0, T_1116_0730 - 1_000_000_000);
+            let status = IngressStatus::new();
+            let exp = t0 + 1_000_000_000;
+            // The sweep at the expiry puts both families on the watchdog.
+            feed_fresh_perps(&mut d, exp);
+            assert_eq!(session_health(&mut d, &status, exp + 1), None);
+            assert_eq!(d.roll_overdue_ns, exp + HL_ROLL_OVERDUE_NS);
+            // The rolls land; the next health pass re-derives the schedule.
+            let (mut etx, _erx) = event_ring_pair();
+            let mask = core_types::event_lane_bit(ChannelId::InstrumentRoll);
+            for (f, spec) in [
+                (0usize, out15(37363, "BTC", "0745")),
+                (1, out15(37362, "ETH", "0745")),
+            ] {
+                perform_roll(
+                    &mut d,
+                    f,
+                    &spec,
+                    false,
+                    &mut etx,
+                    mask,
+                    &status,
+                    &mut NullCapture,
+                )
+                .unwrap();
+            }
+            let at = exp + roll_after_s * 1_000_000_000;
+            feed_fresh_perps(&mut d, at);
+            assert_eq!(session_health(&mut d, &status, at), None);
+            assert_eq!(d.roll_overdue_ns, u64::MAX, "nothing expired is bound");
+            let mut s = 10u64;
+            while s <= 890 {
+                let t = exp + s * 1_000_000_000;
+                feed_fresh_perps(&mut d, t);
+                assert_eq!(
+                    session_health(&mut d, &status, t),
+                    None,
+                    "{s} s after the expiry"
+                );
+                s += 10;
+            }
+            assert_eq!(d.roll_status.roll_overdue(), 0);
+        }
+    }
+
+    /// ROLLWATCH: a family with no instance — SOL, which the venue does
+    /// not list, or a family a reconnect retired — is never judged; and
+    /// once the watchdog fired, the reconnect retires the stuck family
+    /// and it never fires again for it (no loop), even when the
+    /// re-discovery finds no successor.
+    #[test]
+    fn the_roll_watchdog_ignores_families_without_an_instance_and_fires_once() {
+        let t0 = now_ns();
+        let mut d = out15_driver(t0, T_1116_0730 - 1_000_000_000);
+        let status = IngressStatus::new();
+        assert_eq!(d.families().get(2).unwrap().live.outcome, 0, "SOL has none");
+        // ETH rolls in time; BTC's push is lost.
+        let (mut etx, _erx) = event_ring_pair();
+        let mask = core_types::event_lane_bit(ChannelId::InstrumentRoll);
+        perform_roll(
+            &mut d,
+            1,
+            &out15(37362, "ETH", "0745"),
+            false,
+            &mut etx,
+            mask,
+            &status,
+            &mut NullCapture,
+        )
+        .unwrap();
+        let exp = t0 + 1_000_000_000;
+        let at = exp + HL_ROLL_OVERDUE_NS;
+        feed_fresh_perps(&mut d, at);
+        assert_eq!(
+            session_health(&mut d, &status, at),
+            Some(RunResult::RollOverdue)
+        );
+        assert_eq!(d.last_roll_overdue(), Some((0, 37354)));
+
+        // The caller reconnects: BTC is retired (dead: past its expiry).
+        // `reset_for_reconnect` reads the real clock: re-anchor the wall so
+        // that "now" is 32 s past the expiry, as on the venue.
+        d.wall = WallAnchor::new(now_ns(), T_1116_0730 + 32_000_000_000);
+        assert_eq!(d.reset_for_reconnect(9), 1);
+        assert_eq!(d.families_awaiting(), 1);
+        // Re-discovery found nothing (an empty `/info`): BTC stays vacant.
+        assert_eq!(
+            d.rebind_dormant(&[], &mut etx, mask, &status, &mut NullCapture),
+            0
+        );
+        let t1 = at + 2_000_000_000;
+        verify_at(&mut d, t1);
+        let mut s = 0u64;
+        while s <= 800 {
+            let t = t1 + s * 1_000_000_000;
+            feed_fresh_perps(&mut d, t);
+            // ROLLRETRY: from 60 s on the session asks to look again; here
+            // nobody reconnects, so its budget runs out and it goes quiet.
+            let got = session_health(&mut d, &status, t);
+            assert!(
+                got.is_none() || (s >= 60 && got == Some(RunResult::RollRetry)),
+                "{s} s into the new session: {got:?}"
+            );
+            d.roll_retry_at_ns = if s >= 60 { u64::MAX } else { d.roll_retry_at_ns };
+            s += 20;
+        }
+        assert_eq!(d.roll_status.roll_overdue(), 1, "fired once");
+        assert_eq!(d.roll_status.roll_retries(), 1);
+
+        // With the successor listed, the re-discovery binds it instead.
+        let mut d = out15_driver(t0, T_1116_0730 - 1_000_000_000);
+        feed_fresh_perps(&mut d, at);
+        assert_eq!(
+            session_health(&mut d, &status, at),
+            Some(RunResult::RollOverdue)
+        );
+        d.wall = WallAnchor::new(now_ns(), T_1116_0730 + 32_000_000_000);
+        assert_eq!(d.reset_for_reconnect(9), 2, "both expired, both retired");
+        let specs = [out15(37363, "BTC", "0745"), out15(37362, "ETH", "0745")];
+        assert_eq!(
+            d.rebind_dormant(&specs, &mut etx, mask, &status, &mut NullCapture),
+            2
+        );
+        assert_eq!(d.families().get(0).unwrap().live.outcome, 37363);
+        verify_at(&mut d, t1);
+        feed_fresh_perps(&mut d, t1 + 100_000_000_000);
+        assert_eq!(session_health(&mut d, &status, t1 + 100_000_000_000), None);
     }
 }
